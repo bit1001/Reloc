@@ -210,8 +210,6 @@ public final class JoystickDriver: @unchecked Sendable {
             } else {
                 currentSpeedMps = max(desiredSpeed, currentSpeedMps - decel * dt)
             }
-        } else {
-            currentSpeedMps = desiredSpeed
         }
 
         if currentSpeedMps < 0.04 && effectiveMagnitude <= 0.04 {

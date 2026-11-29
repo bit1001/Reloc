@@ -109,12 +109,59 @@ public enum RouteTransportPreset: String, CaseIterable, Codable, Identifiable, S
         }
     }
 
+    public var usesPaceControl: Bool {
+        self == .walking || self == .running
+    }
+
+    /// Supported pace slider bounds in seconds/km (walking & running).
+    public var paceRangeSecondsPerKm: ClosedRange<Double> {
+        switch self {
+        case .walking: return 300.0...1500.0   // 5'00"/km .. 25'00"/km
+        case .running: return 120.0...720.0    // 2'00"/km .. 12'00"/km
+        case .cycling: return 50.0...660.0
+        case .driving: return 22.0...500.0
+        }
+    }
+
     public var speedRangeMps: ClosedRange<Double> {
         switch self {
-        case .walking: return 0.5...3.0
-        case .running: return 1.8...6.5
-        case .cycling: return 2.5...14.0
-        case .driving: return 4.0...35.0
+        case .walking: return 0.5...3.5
+        case .running: return 1.4...8.5
+        case .cycling: return 1.5...20.0
+        case .driving: return 2.0...45.0
+        }
+    }
+
+    public var speedRangeKmh: ClosedRange<Double> {
+        switch self {
+        case .walking: return 2.0...12.0
+        case .running: return 5.0...30.0
+        case .cycling: return 5.0...72.0
+        case .driving: return 10.0...160.0
+        }
+    }
+
+    public var speedStepKmh: Double {
+        switch self {
+        case .walking, .running: return 0.5
+        case .cycling: return 1.0
+        case .driving: return 2.0
+        }
+    }
+
+    public var quickPacePresetsSeconds: [Int] {
+        switch self {
+        case .walking: return [480, 600, 720, 900, 1080]
+        case .running: return [240, 270, 300, 330, 360, 390, 420, 480]
+        case .cycling, .driving: return []
+        }
+    }
+
+    public var quickSpeedPresetsKmh: [Double] {
+        switch self {
+        case .walking, .running: return []
+        case .cycling: return [12, 16, 20, 25, 30, 36]
+        case .driving: return [30, 50, 60, 80, 100, 120]
         }
     }
 
@@ -433,9 +480,14 @@ public enum RouteGeometry {
         let dLat = dNorth / 111_320.0
         let cosLat = max(0.01, cos(latitude * .pi / 180.0))
         let dLon = dEast / (111_320.0 * cosLat)
+        var wrappedLon = longitude + dLon
+        if wrappedLon > 180.0 || wrappedLon < -180.0 {
+            wrappedLon = ((wrappedLon + 180.0).truncatingRemainder(dividingBy: 360.0) + 360.0)
+                .truncatingRemainder(dividingBy: 360.0) - 180.0
+        }
         return (
             min(90.0, max(-90.0, latitude + dLat)),
-            min(180.0, max(-180.0, longitude + dLon))
+            wrappedLon
         )
     }
 
@@ -477,12 +529,33 @@ public enum RouteGeometry {
         return points.last
     }
 
+    public static func sampleBearing(along points: [RoutePoint], atProgress t: Double) -> Double? {
+        guard points.count >= 2 else { return nil }
+        let clamped = min(1.0, max(0.0, t))
+        let total = totalDistance(of: points)
+        guard total > 1e-6 else { return nil }
+        let targetDist = total * clamped
+        var accum = 0.0
+        for i in 0..<(points.count - 1) {
+            let a = points[i]
+            let b = points[i + 1]
+            let seg = distanceMeters(from: a, to: b)
+            if seg > 1e-6 && (accum + seg >= targetDist || i == points.count - 2) {
+                return bearingDegrees(from: a, to: b)
+            }
+            accum += seg
+        }
+        return bearingDegrees(from: points[points.count - 2], to: points[points.count - 1])
+    }
+
     /// Formats a true compass bearing `[0, 360)` as cardinal + degrees, e.g. `"NE 045°"`.
     public static func formatHeading(_ degrees: Double) -> String {
+        guard degrees.isFinite else { return "N 000°" }
         let norm = ((degrees.truncatingRemainder(dividingBy: 360.0)) + 360.0).truncatingRemainder(dividingBy: 360.0)
+        let rounded = Int(norm.rounded()) % 360
         let dirs = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
-        let idx = Int(((norm + 22.5) / 45.0).truncatingRemainder(dividingBy: 8.0))
-        return String(format: "%@ %03.0f°", dirs[max(0, min(7, idx))], norm)
+        let idx = Int(((Double(rounded) + 22.5) / 45.0).truncatingRemainder(dividingBy: 8.0))
+        return String(format: "%@ %03d°", dirs[max(0, min(7, idx))], rounded)
     }
 
     public static func formatDistance(_ meters: Double) -> String {
@@ -496,12 +569,17 @@ public enum RouteGeometry {
         String(format: "%.1f km/h", max(0, mps) * 3.6)
     }
 
-    public static func formatPacePerKm(_ mps: Double) -> String? {
-        guard mps >= 0.4 else { return nil }
-        let secondsPerKm = Int((1000.0 / mps).rounded())
-        let mins = secondsPerKm / 60
-        let secs = secondsPerKm % 60
+    public static func formatPaceSeconds(_ secondsPerKm: Int) -> String {
+        let clamped = max(1, secondsPerKm)
+        let mins = clamped / 60
+        let secs = clamped % 60
         return String(format: "%d'%02d\"/km", mins, secs)
+    }
+
+    public static func formatPacePerKm(_ mps: Double) -> String? {
+        guard mps >= 0.25 else { return nil }
+        let secondsPerKm = Int((1000.0 / mps).rounded())
+        return formatPaceSeconds(secondsPerKm)
     }
 
     public static func formatETA(seconds: Double) -> String {
@@ -619,7 +697,9 @@ public enum RoadRoutePlanner {
     }
 
     private static func fromDirectionsCoord(_ dirCoord: CLLocationCoordinate2D, gcj02Enabled: Bool) -> CLLocationCoordinate2D {
-        if gcj02Enabled && !CoordinateTransform.isOutsideChina(lat: dirCoord.latitude, lon: dirCoord.longitude) {
+        if gcj02Enabled {
+            // Delegate border validation to gcj02ToWGS84 in canonical WGS-84 space so border
+            // roads near HK/Macau whose GCJ-02 shift crosses an exclusion boundary invert cleanly.
             return CoordinateTransform.gcj02ToWGS84(lat: dirCoord.latitude, lon: dirCoord.longitude)
         }
         return dirCoord
@@ -783,6 +863,7 @@ public struct FreehandRouteResult: Sendable {
     public let points: [RoutePoint]
     public let totalDistanceMeters: Double
     public let isClosedLoop: Bool
+    public let detectedClosedLoop: Bool
 }
 
 public enum FreehandRouteProcessor {
@@ -867,7 +948,137 @@ public enum FreehandRouteProcessor {
             basePoints: baseCleaned,
             points: finalPoints,
             totalDistanceMeters: finalDist,
-            isClosedLoop: shouldClose
+            isClosedLoop: shouldClose,
+            detectedClosedLoop: detectedLoop
+        )
+    }
+
+    /// Appends a new user-drawn stroke onto the tail of an existing freehand route,
+    /// preserving earlier segments while smoothly bridging the junction and checking
+    /// whether the extended tail now closes back onto the route's original start point.
+    public static func appendStroke(
+        to existingBase: [RoutePoint],
+        rawCoordinates: [CLLocationCoordinate2D],
+        defaultAltitude: Double,
+        preferredLoopMode: RouteLoopMode
+    ) -> FreehandRouteResult? {
+        guard existingBase.count >= 2 else {
+            return processStroke(
+                rawCoordinates: rawCoordinates,
+                defaultAltitude: defaultAltitude,
+                preferredLoopMode: preferredLoopMode
+            )
+        }
+        guard rawCoordinates.count >= 2 else { return nil }
+
+        // Strip any accidental closing duplicate vertex from the existing base ring.
+        var base = existingBase
+        if base.count >= 3,
+           let first = base.first,
+           let last = base.last,
+           RouteGeometry.distanceMeters(from: first, to: last) < 2.5 {
+            base.removeLast()
+        }
+        guard let anchorTail = base.last else { return nil }
+
+        // 1. Deduplicate the new stroke.
+        let fallbackAlt = anchorTail.altitude.isFinite ? anchorTail.altitude : defaultAltitude
+        var dedupedNew: [RoutePoint] = []
+        dedupedNew.reserveCapacity(rawCoordinates.count)
+        for coord in rawCoordinates {
+            guard coord.latitude.isFinite, coord.longitude.isFinite else { continue }
+            let pt = RoutePoint(latitude: coord.latitude, longitude: coord.longitude, altitude: fallbackAlt)
+            if let prev = dedupedNew.last, RouteGeometry.distanceMeters(from: prev, to: pt) < 1.0 {
+                continue
+            }
+            dedupedNew.append(pt)
+        }
+        if let lastRaw = rawCoordinates.last,
+           let lastKept = dedupedNew.last,
+           lastRaw.latitude.isFinite, lastRaw.longitude.isFinite {
+            let endPt = RoutePoint(latitude: lastRaw.latitude, longitude: lastRaw.longitude, altitude: fallbackAlt)
+            if RouteGeometry.distanceMeters(from: lastKept, to: endPt) >= 0.5 {
+                dedupedNew.append(endPt)
+            }
+        }
+        guard dedupedNew.count >= 2 else { return nil }
+
+        // Drop leading vertices that duplicate the existing tail.
+        while dedupedNew.count > 1,
+              let firstNew = dedupedNew.first,
+              RouteGeometry.distanceMeters(from: anchorTail, to: firstNew) < 2.0 {
+            dedupedNew.removeFirst()
+        }
+        guard let firstNew = dedupedNew.first else { return nil }
+
+        let newSegmentDist = RouteGeometry.distanceMeters(from: anchorTail, to: firstNew)
+            + RouteGeometry.totalDistance(of: dedupedNew)
+        guard newSegmentDist >= 6.0 else { return nil }
+
+        // 2. Simplify only the newly drawn segment so prior segments stay faithful.
+        let dpEpsilon = min(5.0, max(2.2, newSegmentDist * 0.006))
+        let simplifiedNew = dedupedNew.count >= 3
+            ? douglasPeucker(dedupedNew, epsilonMeters: dpEpsilon)
+            : dedupedNew
+        let cleanedNew = simplifiedNew.isEmpty ? dedupedNew : simplifiedNew
+
+        // 3. Bridge smoothly if the user started a bit ahead of the previous tail.
+        var combined = base
+        let joinGap = RouteGeometry.distanceMeters(from: anchorTail, to: cleanedNew[0])
+        if joinGap > 18.0 {
+            let steps = max(2, min(12, Int(ceil(joinGap / 14.0))))
+            for i in 1..<steps {
+                let t = Double(i) / Double(steps)
+                combined.append(RoutePoint(
+                    latitude: anchorTail.latitude + (cleanedNew[0].latitude - anchorTail.latitude) * t,
+                    longitude: anchorTail.longitude + (cleanedNew[0].longitude - anchorTail.longitude) * t,
+                    altitude: anchorTail.altitude + (cleanedNew[0].altitude - anchorTail.altitude) * t
+                ))
+            }
+        }
+        let appendedStartIdx = combined.count
+        combined.append(contentsOf: cleanedNew)
+
+        // 4. Smart closed-loop detection checking whether the newly extended tail returns to start.
+        let combinedDist = RouteGeometry.totalDistance(of: combined)
+        let closeThreshold = min(120.0, max(35.0, combinedDist * 0.14))
+        var detectedLoop = false
+        if combined.count >= 6 && combinedDist >= 60.0 {
+            let first = combined[0]
+            let tailStart = max(3, max(appendedStartIdx, Int(Double(combined.count) * 0.72)))
+            var bestIdx = combined.count - 1
+            var bestGap = RouteGeometry.distanceMeters(from: first, to: combined[bestIdx])
+            if tailStart < combined.count - 1 {
+                for idx in tailStart..<(combined.count - 1) {
+                    let g = RouteGeometry.distanceMeters(from: first, to: combined[idx])
+                    if g < bestGap {
+                        bestGap = g
+                        bestIdx = idx
+                    }
+                }
+            }
+            if bestGap <= closeThreshold {
+                detectedLoop = true
+                if bestIdx < combined.count - 1 {
+                    let trimmed = Array(combined[0...bestIdx])
+                    if trimmed.count >= 4 && RouteGeometry.totalDistance(of: trimmed) >= 50.0 {
+                        combined = trimmed
+                    }
+                }
+            }
+        }
+
+        let shouldClose = detectedLoop || preferredLoopMode == .loop
+        let finalPoints = buildPolyline(fromBase: combined, closed: shouldClose)
+        let finalDist = RouteGeometry.totalDistance(of: finalPoints)
+        guard finalPoints.count >= 2, finalDist >= 10.0 else { return nil }
+
+        return FreehandRouteResult(
+            basePoints: combined,
+            points: finalPoints,
+            totalDistanceMeters: finalDist,
+            isClosedLoop: shouldClose,
+            detectedClosedLoop: detectedLoop
         )
     }
 
@@ -1393,8 +1604,12 @@ public final class TrajectoryDriver: @unchecked Sendable {
         lock.lock()
         loopMode = newMode
         if newMode != .once && isCompleted {
-            isCompleted = false
-            lastAdvanceTime = ProcessInfo.processInfo.systemUptime
+            let hitDistGoal = targetTotalDistanceMeters.map { cumulativeTraveledMeters >= $0 } ?? false
+            let hitLapGoal = targetLaps.map { lapCount >= $0 } ?? false
+            if !hitDistGoal && !hitLapGoal {
+                isCompleted = false
+                lastAdvanceTime = ProcessInfo.processInfo.systemUptime
+            }
         }
         lock.unlock()
     }
@@ -1505,53 +1720,80 @@ public final class TrajectoryDriver: @unchecked Sendable {
         }
 
         if stepMeters > 0 {
-            cumulativeTraveledMeters += stepMeters
-            if !isReversing {
-                distanceAlongPath += stepMeters
-                if distanceAlongPath >= totalDistanceMeters {
-                    switch loopMode {
-                    case .once:
-                        distanceAlongPath = totalDistanceMeters
-                        currentSpeedMps = 0.0
-                        isCompleted = true
-                    case .roundTrip:
-                        let overshoot = distanceAlongPath - totalDistanceMeters
-                        distanceAlongPath = max(0.0, totalDistanceMeters - overshoot)
-                        isReversing = true
-                        currentSpeedMps *= 0.45
-                    case .loop:
-                        if let maxLaps = targetLaps, lapCount >= maxLaps {
+            var remainingStep = stepMeters
+            var actualMovedMeters = 0.0
+            var iterations = 0
+            while remainingStep > 1e-9 && !isCompleted && iterations < 64 {
+                iterations += 1
+                if !isReversing {
+                    let distToEnd = max(0.0, totalDistanceMeters - distanceAlongPath)
+                    if remainingStep < distToEnd {
+                        distanceAlongPath += remainingStep
+                        actualMovedMeters += remainingStep
+                        remainingStep = 0.0
+                    } else {
+                        actualMovedMeters += distToEnd
+                        remainingStep -= distToEnd
+                        switch loopMode {
+                        case .once:
                             distanceAlongPath = totalDistanceMeters
                             currentSpeedMps = 0.0
                             isCompleted = true
-                        } else {
-                            distanceAlongPath = distanceAlongPath.truncatingRemainder(dividingBy: totalDistanceMeters)
-                            lapCount += 1
-                            if !isClosedCircuit {
-                                didTeleportLap = true
-                                currentSpeedMps *= 0.5
+                            remainingStep = 0.0
+                        case .roundTrip:
+                            distanceAlongPath = totalDistanceMeters
+                            isReversing = true
+                            currentSpeedMps *= 0.45
+                        case .loop:
+                            if let maxLaps = targetLaps, lapCount >= maxLaps {
+                                distanceAlongPath = totalDistanceMeters
+                                currentSpeedMps = 0.0
+                                isCompleted = true
+                                remainingStep = 0.0
+                            } else {
+                                distanceAlongPath = 0.0
+                                lapCount += 1
+                                if !isClosedCircuit {
+                                    didTeleportLap = true
+                                    currentSpeedMps *= 0.5
+                                }
                             }
                         }
                     }
-                }
-            } else {
-                distanceAlongPath -= stepMeters
-                if distanceAlongPath <= 0.0 {
-                    if let maxLaps = targetLaps, lapCount >= maxLaps {
-                        distanceAlongPath = 0.0
-                        currentSpeedMps = 0.0
-                        isCompleted = true
+                } else {
+                    let distToStart = max(0.0, distanceAlongPath)
+                    if remainingStep < distToStart {
+                        distanceAlongPath -= remainingStep
+                        actualMovedMeters += remainingStep
+                        remainingStep = 0.0
                     } else {
-                        let overshoot = -distanceAlongPath
-                        distanceAlongPath = min(totalDistanceMeters, overshoot)
-                        isReversing = false
-                        lapCount += 1
-                        currentSpeedMps *= 0.45
+                        actualMovedMeters += distToStart
+                        remainingStep -= distToStart
+                        if loopMode == .once {
+                            distanceAlongPath = 0.0
+                            isReversing = false
+                            currentSpeedMps = 0.0
+                            isCompleted = true
+                            remainingStep = 0.0
+                        } else if let maxLaps = targetLaps, lapCount >= maxLaps {
+                            distanceAlongPath = 0.0
+                            isReversing = false
+                            currentSpeedMps = 0.0
+                            isCompleted = true
+                            remainingStep = 0.0
+                        } else {
+                            distanceAlongPath = 0.0
+                            isReversing = false
+                            lapCount += 1
+                            currentSpeedMps *= 0.45
+                        }
                     }
                 }
             }
+            cumulativeTraveledMeters += actualMovedMeters
         }
 
+        let movementSpeedMps = currentSpeedMps
         if reachedGoalDistance {
             currentSpeedMps = 0.0
             isCompleted = true
@@ -1611,8 +1853,9 @@ public final class TrajectoryDriver: @unchecked Sendable {
         } else if useDisplacementKinematics {
             emittedCourse = RouteGeometry.bearingDegrees(from: prevPt, to: curPt)
             let chordSpeedMps = actualStepDist / dt
-            let lowerBound = max(0.2, currentSpeedMps * 0.75)
-            let upperBound = max(lowerBound, min(baseSpeedMps * 1.35, currentSpeedMps * 1.25))
+            let refSpeed = max(currentSpeedMps, movementSpeedMps)
+            let lowerBound = max(0.2, refSpeed * 0.75)
+            let upperBound = max(lowerBound, min(baseSpeedMps * 1.35, refSpeed * 1.25))
             emittedSpeedMps = min(upperBound, max(lowerBound, chordSpeedMps))
         } else {
             emittedSpeedMps = currentSpeedMps

@@ -2,19 +2,26 @@ import SwiftUI
 
 /// Ergonomic 360° glassmorphic thumb joystick overlay for real-time free-roam GPS movement.
 struct JoystickPadView: View {
+    private struct DragVectorState: Equatable {
+        var isDragging: Bool = false
+        var offset: CGSize = .zero
+        var headingDegrees: Double? = nil
+    }
+
     let headingDegrees: Double
     let isMoving: Bool
     let isCruiseLocked: Bool
     let isWaitingForLock: Bool
     let onVectorChange: (_ magnitude: Double, _ headingDegrees: Double?) -> Void
-    let onToggleCruise: () -> Void
 
-    @State private var knobOffset: CGSize = .zero
-    @State private var isDragging = false
+    @GestureState private var dragState = DragVectorState()
 
     private let outerDiameter: CGFloat = 134
     private let knobDiameter: CGFloat = 48
     private var maxRadius: CGFloat { (outerDiameter - knobDiameter) * 0.5 }
+    private var activeHeadingDegrees: Double {
+        dragState.headingDegrees ?? headingDegrees
+    }
 
     var body: some View {
         ZStack {
@@ -27,8 +34,8 @@ struct JoystickPadView: View {
                         .strokeBorder(
                             isCruiseLocked
                                 ? RelocTheme.emerald.opacity(0.8)
-                                : (isDragging ? RelocTheme.accent.opacity(0.65) : Color.white.opacity(0.28)),
-                            lineWidth: isCruiseLocked || isDragging ? 2.0 : 0.9
+                                : (dragState.isDragging ? RelocTheme.accent.opacity(0.65) : Color.white.opacity(0.28)),
+                            lineWidth: isCruiseLocked || dragState.isDragging ? 2.0 : 0.9
                         )
                 )
                 .shadow(color: .black.opacity(0.18), radius: 12, y: 5)
@@ -39,12 +46,12 @@ struct JoystickPadView: View {
                 .frame(width: outerDiameter * 0.56, height: outerDiameter * 0.56)
 
             // Outer directional caret along active heading (clears cardinal labels completely)
-            if isDragging || isCruiseLocked || isMoving {
+            if dragState.isDragging || isCruiseLocked || isMoving {
                 Image(systemName: "arrowtriangle.up.fill")
                     .font(.system(size: 10, weight: .bold))
                     .foregroundStyle(isCruiseLocked ? RelocTheme.emerald : RelocTheme.accent)
                     .offset(y: -(outerDiameter * 0.5 - 8))
-                    .rotationEffect(.degrees(headingDegrees))
+                    .rotationEffect(.degrees(activeHeadingDegrees))
             }
 
             // Cardinal labels tucked cleanly inside the rim
@@ -81,23 +88,23 @@ struct JoystickPadView: View {
                     Image(systemName: isCruiseLocked ? "location.north.fill" : "safari.fill")
                         .font(.system(size: 17, weight: .bold))
                         .foregroundStyle(.white)
-                        .rotationEffect(.degrees(isCruiseLocked ? headingDegrees : 0))
+                        .rotationEffect(.degrees(isCruiseLocked ? activeHeadingDegrees : 0))
                 )
                 .overlay(
                     Circle().strokeBorder(Color.white.opacity(0.4), lineWidth: 1.2)
                 )
                 .shadow(color: (isCruiseLocked ? RelocTheme.emerald : RelocTheme.accent).opacity(0.35), radius: 8, y: 3)
-                .offset(knobOffset)
+                .offset(dragState.offset)
+                .animation(
+                    dragState.isDragging ? nil : .spring(response: 0.24, dampingFraction: 0.72),
+                    value: dragState.offset
+                )
                 .opacity(isWaitingForLock ? 0.55 : 1.0)
         }
         .contentShape(Circle())
         .gesture(
             DragGesture(minimumDistance: 0)
-                .onChanged { value in
-                    if !isDragging {
-                        isDragging = true
-                        RelocTheme.hapticLight()
-                    }
+                .updating($dragState) { value, state, _ in
                     let dx = value.translation.width
                     let dy = value.translation.height
                     let dist = hypot(dx, dy)
@@ -105,19 +112,32 @@ struct JoystickPadView: View {
                     let angleRad = atan2(dx, -dy) // 0 = North (-y), +90° = East (+x)
                     let clampedX = sin(angleRad) * clampedDist
                     let clampedY = -cos(angleRad) * clampedDist
-                    knobOffset = CGSize(width: clampedX, height: clampedY)
-
+                    let magnitude = Double(clampedDist / max(1, maxRadius))
+                    let headingDeg = ((angleRad * 180.0 / .pi) + 360.0).truncatingRemainder(dividingBy: 360.0)
+                    state = DragVectorState(
+                        isDragging: true,
+                        offset: CGSize(width: clampedX, height: clampedY),
+                        headingDegrees: magnitude > 0.04 ? headingDeg : nil
+                    )
+                }
+                .onChanged { value in
+                    let dx = value.translation.width
+                    let dy = value.translation.height
+                    let clampedDist = min(maxRadius, hypot(dx, dy))
+                    let angleRad = atan2(dx, -dy)
                     let magnitude = Double(clampedDist / max(1, maxRadius))
                     let headingDeg = ((angleRad * 180.0 / .pi) + 360.0).truncatingRemainder(dividingBy: 360.0)
                     onVectorChange(magnitude, magnitude > 0.04 ? headingDeg : nil)
                 }
-                .onEnded { _ in
-                    isDragging = false
-                    withAnimation(.spring(response: 0.24, dampingFraction: 0.72)) {
-                        knobOffset = .zero
-                    }
-                    onVectorChange(0.0, nil)
-                }
         )
+        .relocOnChange(of: dragState.isDragging) { dragging in
+            if dragging {
+                RelocTheme.hapticLight()
+            } else {
+                // Always zero out the driver on both normal release and system gesture cancellation.
+                onVectorChange(0.0, nil)
+            }
+        }
+        .environment(\.layoutDirection, .leftToRight)
     }
 }

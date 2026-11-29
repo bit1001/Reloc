@@ -180,7 +180,7 @@ public final class IAP2Link {
             let retryMs = Int(UInt16(payload[4]) << 8 | UInt16(payload[5]))
             let sessions = payload.subdata(in: 10..<payload.count)
 
-            if version != 1 || window < 1 || maxSize < 10 || sessions.count % 3 != 0 {
+            if version != 1 || window < 1 || maxSize < 11 || sessions.count % 3 != 0 {
                 throw IAP2LinkError.protocolError("Unsupported peer iAP2 link parameters")
             }
 
@@ -333,7 +333,10 @@ public final class IAP2Link {
                 while true {
                     let remaining = deadline - Self.monotonicNow
                     if remaining <= 0 { break }
-                    guard let incoming = try readPacket(timeout: remaining) else { break }
+                    guard let incoming = try readPacket(timeout: remaining) else {
+                        if Self.monotonicNow >= deadline { break }
+                        continue
+                    }
                     try accept(incoming)
                     if (incoming.flags & RLIAP2LinkFlags.ACK.rawValue) != 0 &&
                         incoming.acknowledgement == sequence {

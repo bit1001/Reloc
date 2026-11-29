@@ -23,6 +23,17 @@ final class LocationRefreshPresenter: NSObject, ObservableObject {
     private var dismissTimer: Timer?
     private var heartbeatTimer: Timer?
 
+    private struct RenderCacheKey: Equatable {
+        let outcome: Outcome
+        let stepIndex: Int
+        let headline: String
+        let subtitle: String
+        let countdownSeconds: Int?
+        let languageCode: String
+    }
+
+    private static let sharedColorSpace = CGColorSpaceCreateDeviceRGB()
+
     private var stepIndex: Int = 1
     private var headline: String = L10n.tr("pip.preparing.headline")
     private var subtitle: String = L10n.tr("pip.preparing.subtitle")
@@ -31,8 +42,11 @@ final class LocationRefreshPresenter: NSObject, ObservableObject {
     private var frameCounter: Int64 = 0
     private var wantsAutoStart = false
     private var pixelBufferPool: CVPixelBufferPool?
+    private var cachedRenderKey: RenderCacheKey?
+    private var cachedPixelBuffer: CVPixelBuffer?
+    private var cachedFormatDescription: CMVideoFormatDescription?
 
-    enum Outcome {
+    enum Outcome: Equatable {
         case inProgress
         case succeeded
         case failed
@@ -59,12 +73,18 @@ final class LocationRefreshPresenter: NSObject, ObservableObject {
 
         guard AVPictureInPictureController.isPictureInPictureSupported() else {
             isSupported = false
+            wantsAutoStart = false
+            onGuideClosed?()
             return
         }
         isSupported = true
 
+        guard ensureControllerAttached() else {
+            wantsAutoStart = false
+            onGuideClosed?()
+            return
+        }
         configureAudioSession()
-        ensureControllerAttached()
         enqueueCurrentFrame()
         startHeartbeat()
 
@@ -130,7 +150,8 @@ final class LocationRefreshPresenter: NSObject, ObservableObject {
 
     func togglePiP() {
         guard let pip = pipController else {
-            ensureControllerAttached()
+            guard ensureControllerAttached() else { return }
+            configureAudioSession()
             enqueueCurrentFrame()
             wantsAutoStart = true
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
@@ -142,21 +163,30 @@ final class LocationRefreshPresenter: NSObject, ObservableObject {
             wantsAutoStart = false
             pip.stopPictureInPicture()
         } else if pip.isPictureInPicturePossible {
+            configureAudioSession()
             pip.startPictureInPicture()
         } else {
+            configureAudioSession()
             wantsAutoStart = true
             enqueueCurrentFrame()
         }
     }
 
     func teardown() {
+        cleanupControllerResources(stopActivePiP: true)
+    }
+
+    private func cleanupControllerResources(stopActivePiP: Bool) {
         dismissTimer?.invalidate()
         dismissTimer = nil
         stopHeartbeat()
         wantsAutoStart = false
 
-        if let pip = pipController, pip.isPictureInPictureActive {
-            pip.stopPictureInPicture()
+        if let pip = pipController {
+            pip.delegate = nil
+            if stopActivePiP && pip.isPictureInPictureActive {
+                pip.stopPictureInPicture()
+            }
         }
         possibleObserver?.invalidate()
         possibleObserver = nil
@@ -164,6 +194,9 @@ final class LocationRefreshPresenter: NSObject, ObservableObject {
         hostView?.removeFromSuperview()
         hostView = nil
         pixelBufferPool = nil
+        cachedRenderKey = nil
+        cachedPixelBuffer = nil
+        cachedFormatDescription = nil
         isActive = false
         isPossible = false
         deactivateAudioSession()
@@ -181,8 +214,9 @@ final class LocationRefreshPresenter: NSObject, ObservableObject {
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
-    private func ensureControllerAttached() {
-        guard let window = Self.activeKeyWindow() else { return }
+    @discardableResult
+    private func ensureControllerAttached() -> Bool {
+        guard let window = Self.activeKeyWindow() else { return false }
 
         if hostView == nil {
             let view = SampleBufferHostView(frame: CGRect(x: 16, y: 120, width: 320, height: 112))
@@ -195,7 +229,7 @@ final class LocationRefreshPresenter: NSObject, ObservableObject {
             window.addSubview(hostView!)
         }
 
-        guard let displayLayer = hostView?.displayLayer else { return }
+        guard let displayLayer = hostView?.displayLayer else { return false }
         displayLayer.videoGravity = .resizeAspect
 
         if pipController == nil {
@@ -210,14 +244,16 @@ final class LocationRefreshPresenter: NSObject, ObservableObject {
             possibleObserver = controller.observe(\.isPictureInPicturePossible, options: [.initial, .new]) { [weak self] ctrl, _ in
                 let possible = ctrl.isPictureInPicturePossible
                 Task { @MainActor in
-                    self?.isPossible = possible
+                    guard let self, self.pipController === ctrl else { return }
+                    self.isPossible = possible
                     if possible {
-                        self?.tryStartPiPIfDesired()
+                        self.tryStartPiPIfDesired()
                     }
                 }
             }
             pipController = controller
         }
+        return true
     }
 
     private func tryStartPiPIfDesired() {
@@ -231,13 +267,13 @@ final class LocationRefreshPresenter: NSObject, ObservableObject {
         guard let displayLayer = hostView?.displayLayer else { return }
         if #available(iOS 17.0, *) {
             let renderer = displayLayer.sampleBufferRenderer
-            if renderer.status == .failed {
+            if renderer.status == .failed || renderer.requiresFlushToResumeDecoding {
                 renderer.flush()
             }
             guard let buffer = renderSampleBuffer() else { return }
             renderer.enqueue(buffer)
         } else {
-            if displayLayer.status == .failed {
+            if displayLayer.status == .failed || displayLayer.requiresFlushToResumeDecoding {
                 displayLayer.flush()
             }
             guard let buffer = renderSampleBuffer() else { return }
@@ -271,59 +307,86 @@ final class LocationRefreshPresenter: NSObject, ObservableObject {
         let width = 640
         let height = 224
 
-        var pixelBuffer: CVPixelBuffer?
-        let status: CVReturn
-        if let pool = ensurePixelBufferPool(width: width, height: height) {
-            status = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pixelBuffer)
+        let renderKey = RenderCacheKey(
+            outcome: outcome,
+            stepIndex: stepIndex,
+            headline: headline,
+            subtitle: subtitle,
+            countdownSeconds: countdownSeconds,
+            languageCode: L10n.resolvedLanguageCode
+        )
+
+        let pb: CVPixelBuffer
+        let format: CMVideoFormatDescription
+
+        if renderKey == cachedRenderKey,
+           let existingPB = cachedPixelBuffer,
+           let existingFormat = cachedFormatDescription {
+            pb = existingPB
+            format = existingFormat
         } else {
-            let attrs: [CFString: Any] = [
-                kCVPixelBufferCGImageCompatibilityKey: true,
-                kCVPixelBufferCGBitmapContextCompatibilityKey: true,
-                kCVPixelBufferIOSurfacePropertiesKey: [:],
-            ]
-            status = CVPixelBufferCreate(
-                kCFAllocatorDefault,
-                width,
-                height,
-                kCVPixelFormatType_32BGRA,
-                attrs as CFDictionary,
-                &pixelBuffer
-            )
+            var pixelBuffer: CVPixelBuffer?
+            let status: CVReturn
+            if let pool = ensurePixelBufferPool(width: width, height: height) {
+                status = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pixelBuffer)
+            } else {
+                let attrs: [CFString: Any] = [
+                    kCVPixelBufferCGImageCompatibilityKey: true,
+                    kCVPixelBufferCGBitmapContextCompatibilityKey: true,
+                    kCVPixelBufferIOSurfacePropertiesKey: [:],
+                ]
+                status = CVPixelBufferCreate(
+                    kCFAllocatorDefault,
+                    width,
+                    height,
+                    kCVPixelFormatType_32BGRA,
+                    attrs as CFDictionary,
+                    &pixelBuffer
+                )
+            }
+            guard status == kCVReturnSuccess, let newPB = pixelBuffer else { return nil }
+
+            CVPixelBufferLockBaseAddress(newPB, [])
+            let drewSuccessfully: Bool = {
+                defer { CVPixelBufferUnlockBaseAddress(newPB, []) }
+                guard let base = CVPixelBufferGetBaseAddress(newPB) else { return false }
+                let bytesPerRow = CVPixelBufferGetBytesPerRow(newPB)
+                let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+
+                guard let ctx = CGContext(
+                    data: base,
+                    width: width,
+                    height: height,
+                    bitsPerComponent: 8,
+                    bytesPerRow: bytesPerRow,
+                    space: Self.sharedColorSpace,
+                    bitmapInfo: bitmapInfo
+                ) else { return false }
+
+                // Flip coordinates so UIKit/NSString drawing is upright
+                ctx.translateBy(x: 0, y: CGFloat(height))
+                ctx.scaleBy(x: 1.0, y: -1.0)
+
+                UIGraphicsPushContext(ctx)
+                drawCard(in: CGRect(x: 0, y: 0, width: width, height: height))
+                UIGraphicsPopContext()
+                return true
+            }()
+            guard drewSuccessfully else { return nil }
+
+            var formatDesc: CMVideoFormatDescription?
+            guard CMVideoFormatDescriptionCreateForImageBuffer(
+                allocator: kCFAllocatorDefault,
+                imageBuffer: newPB,
+                formatDescriptionOut: &formatDesc
+            ) == noErr, let newFormat = formatDesc else { return nil }
+
+            cachedRenderKey = renderKey
+            cachedPixelBuffer = newPB
+            cachedFormatDescription = newFormat
+            pb = newPB
+            format = newFormat
         }
-        guard status == kCVReturnSuccess, let pb = pixelBuffer else { return nil }
-
-        CVPixelBufferLockBaseAddress(pb, [])
-        defer { CVPixelBufferUnlockBaseAddress(pb, []) }
-
-        guard let base = CVPixelBufferGetBaseAddress(pb) else { return nil }
-        let bytesPerRow = CVPixelBufferGetBytesPerRow(pb)
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
-
-        guard let ctx = CGContext(
-            data: base,
-            width: width,
-            height: height,
-            bitsPerComponent: 8,
-            bytesPerRow: bytesPerRow,
-            space: colorSpace,
-            bitmapInfo: bitmapInfo
-        ) else { return nil }
-
-        // Flip coordinates so UIKit/NSString drawing is upright
-        ctx.translateBy(x: 0, y: CGFloat(height))
-        ctx.scaleBy(x: 1.0, y: -1.0)
-
-        UIGraphicsPushContext(ctx)
-        drawCard(in: CGRect(x: 0, y: 0, width: width, height: height))
-        UIGraphicsPopContext()
-
-        var formatDesc: CMVideoFormatDescription?
-        guard CMVideoFormatDescriptionCreateForImageBuffer(
-            allocator: kCFAllocatorDefault,
-            imageBuffer: pb,
-            formatDescriptionOut: &formatDesc
-        ) == noErr, let format = formatDesc else { return nil }
 
         frameCounter += 1
         var timing = CMSampleTimingInfo(
@@ -369,7 +432,7 @@ final class LocationRefreshPresenter: NSObject, ObservableObject {
         }
 
         if let ctx = UIGraphicsGetCurrentContext(),
-           let grad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: bgColors as CFArray, locations: [0, 1]) {
+           let grad = CGGradient(colorsSpace: Self.sharedColorSpace, colors: bgColors as CFArray, locations: [0, 1]) {
             ctx.drawLinearGradient(grad, start: .zero, end: CGPoint(x: rect.maxX, y: rect.maxY), options: [])
         }
 
@@ -386,30 +449,40 @@ final class LocationRefreshPresenter: NSObject, ObservableObject {
         accentColor.setFill()
         UIRectFill(CGRect(x: 0, y: 0, width: rect.width, height: 6))
 
+        let isRTL = L10n.isRTL
+        let writingDirection: NSWritingDirection = isRTL ? .rightToLeft : .leftToRight
+
         // Header badge
-        let dotRect = CGRect(x: 24, y: 26, width: 12, height: 12)
+        let dotRect = CGRect(x: isRTL ? rect.width - 36 : 24, y: 26, width: 12, height: 12)
         UIBezierPath(ovalIn: dotRect).fill()
+
+        let headerPara = NSMutableParagraphStyle()
+        headerPara.alignment = isRTL ? .right : .left
+        headerPara.baseWritingDirection = writingDirection
+        headerPara.lineBreakMode = .byTruncatingTail
 
         let headerText = L10n.tr("pip.header") as NSString
         headerText.draw(
-            at: CGPoint(x: 46, y: 20),
+            in: CGRect(x: isRTL ? 24 : 46, y: 20, width: rect.width - 70, height: 32),
             withAttributes: [
                 .font: UIFont.systemFont(ofSize: 21, weight: .semibold),
                 .foregroundColor: UIColor.white.withAlphaComponent(0.88),
+                .paragraphStyle: headerPara,
             ]
         )
 
-        // Right countdown or step pill
+        // Trailing countdown or step pill
         if outcome == .inProgress {
             let statusBadge = L10n.format("pip.step_badge", stepIndex) as NSString
-            let size = statusBadge.size(withAttributes: [
-                .font: UIFont.monospacedDigitSystemFont(ofSize: 19, weight: .semibold),
-            ])
+            let badgePara = NSMutableParagraphStyle()
+            badgePara.alignment = isRTL ? .left : .right
+            badgePara.baseWritingDirection = writingDirection
             statusBadge.draw(
-                at: CGPoint(x: rect.width - size.width - 24, y: 22),
+                in: CGRect(x: 24, y: 22, width: rect.width - 48, height: 30),
                 withAttributes: [
                     .font: UIFont.monospacedDigitSystemFont(ofSize: 19, weight: .semibold),
                     .foregroundColor: accentColor,
+                    .paragraphStyle: badgePara,
                 ]
             )
         }
@@ -420,15 +493,18 @@ final class LocationRefreshPresenter: NSObject, ObservableObject {
 
         if let secs = countdownSeconds {
             let text = (secs > 0 ? L10n.format("pip.countdown.seconds", secs) : L10n.tr("pip.countdown.now")) as NSString
+            let bigPara = NSMutableParagraphStyle()
+            bigPara.alignment = .center
+            bigPara.baseWritingDirection = writingDirection
             let bigAttrs: [NSAttributedString.Key: Any] = [
                 .font: UIFont.monospacedDigitSystemFont(ofSize: secs > 0 ? 68 : 44, weight: .bold),
                 .foregroundColor: secs > 0
                     ? UIColor(red: 1.0, green: 0.80, blue: 0.28, alpha: 1)
                     : UIColor(red: 0.16, green: 0.86, blue: 0.56, alpha: 1),
+                .paragraphStyle: bigPara,
             ]
-            let bigSize = text.size(withAttributes: bigAttrs)
             text.draw(
-                at: CGPoint(x: (rect.width - bigSize.width) / 2, y: secs > 0 ? 70 : 84),
+                in: CGRect(x: 24, y: secs > 0 ? 70 : 84, width: rect.width - 48, height: secs > 0 ? 86 : 64),
                 withAttributes: bigAttrs
             )
 
@@ -436,6 +512,7 @@ final class LocationRefreshPresenter: NSObject, ObservableObject {
             let hintPara = NSMutableParagraphStyle()
             hintPara.alignment = .center
             hintPara.lineBreakMode = .byWordWrapping
+            hintPara.baseWritingDirection = writingDirection
             let hintAttrs: [NSAttributedString.Key: Any] = [
                 .font: UIFont.systemFont(ofSize: 20, weight: .medium),
                 .foregroundColor: UIColor.white.withAlphaComponent(0.82),
@@ -448,9 +525,11 @@ final class LocationRefreshPresenter: NSObject, ObservableObject {
         } else {
             let paragraph = NSMutableParagraphStyle()
             paragraph.lineBreakMode = .byTruncatingTail
+            paragraph.alignment = isRTL ? .right : .left
+            paragraph.baseWritingDirection = writingDirection
 
             (headline as NSString).draw(
-                in: CGRect(x: 24, y: 76, width: rect.width - 48, height: 42),
+                in: CGRect(x: 24, y: 74, width: rect.width - 48, height: 46),
                 withAttributes: [
                     .font: UIFont.systemFont(ofSize: 30, weight: .bold),
                     .foregroundColor: UIColor.white,
@@ -460,8 +539,10 @@ final class LocationRefreshPresenter: NSObject, ObservableObject {
 
             let subPara = NSMutableParagraphStyle()
             subPara.lineSpacing = 4
+            subPara.alignment = isRTL ? .right : .left
+            subPara.baseWritingDirection = writingDirection
             (subtitle as NSString).draw(
-                in: CGRect(x: 24, y: 126, width: rect.width - 48, height: 76),
+                in: CGRect(x: 24, y: 124, width: rect.width - 48, height: 84),
                 withAttributes: [
                     .font: UIFont.systemFont(ofSize: 22, weight: .medium),
                     .foregroundColor: UIColor.white.withAlphaComponent(0.76),
@@ -486,26 +567,23 @@ final class LocationRefreshPresenter: NSObject, ObservableObject {
 extension LocationRefreshPresenter: AVPictureInPictureControllerDelegate {
     nonisolated func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
         Task { @MainActor in
+            guard pictureInPictureController === self.pipController else { return }
             self.isActive = true
         }
     }
 
     nonisolated func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
         Task { @MainActor in
-            self.isActive = false
-            self.wantsAutoStart = false
-            self.stopHeartbeat()
-            self.deactivateAudioSession()
+            guard pictureInPictureController === self.pipController else { return }
+            self.cleanupControllerResources(stopActivePiP: false)
             self.onGuideClosed?()
         }
     }
 
     nonisolated func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, failedToStartPictureInPictureWithError error: Error) {
         Task { @MainActor in
-            self.isActive = false
-            self.wantsAutoStart = false
-            self.stopHeartbeat()
-            self.deactivateAudioSession()
+            guard pictureInPictureController === self.pipController else { return }
+            self.cleanupControllerResources(stopActivePiP: false)
             self.onGuideClosed?()
         }
     }
@@ -524,6 +602,7 @@ extension LocationRefreshPresenter: AVPictureInPictureSampleBufferPlaybackDelega
 
     nonisolated func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, didTransitionToRenderSize newRenderSize: CMVideoDimensions) {
         Task { @MainActor in
+            guard pictureInPictureController === self.pipController else { return }
             self.enqueueCurrentFrame()
         }
     }

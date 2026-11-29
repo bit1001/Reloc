@@ -24,6 +24,8 @@ public final class RelocViewModel: ObservableObject {
     private let geocoder = CLGeocoder()
     private var cancellables = Set<AnyCancellable>()
 
+    @Published public var selectedTab: Int = 0
+
     @Published public var intervalSeconds: Double {
         didSet { store.intervalSeconds = intervalSeconds }
     }
@@ -31,7 +33,10 @@ public final class RelocViewModel: ObservableObject {
         didSet { store.durationSeconds = durationSeconds }
     }
     @Published public var gcj02CorrectionEnabled: Bool {
-        didSet { store.gcj02CorrectionEnabled = gcj02CorrectionEnabled }
+        didSet {
+            store.gcj02CorrectionEnabled = gcj02CorrectionEnabled
+            rebuildCachedRouteMapCoordinates()
+        }
     }
     @Published public var microJitterEnabled: Bool {
         didSet {
@@ -51,14 +56,34 @@ public final class RelocViewModel: ObservableObject {
     @Published public var appLanguage: AppLanguage {
         didSet {
             store.appLanguage = appLanguage
-            reverseGeocode(wgsLocation: inspectedLocation)
+            Self.applyLayoutDirection(isRTL: appLanguage.isRTL)
+            if !isCurrentInspectedFavorite {
+                reverseGeocode(wgsLocation: inspectedLocation)
+            }
+        }
+    }
+
+    public static func applyLayoutDirection(isRTL: Bool) {
+        let semantic: UISemanticContentAttribute = isRTL ? .forceRightToLeft : .forceLeftToRight
+        UIView.appearance().semanticContentAttribute = semantic
+        UINavigationBar.appearance().semanticContentAttribute = semantic
+        UITabBar.appearance().semanticContentAttribute = semantic
+        for scene in UIApplication.shared.connectedScenes {
+            guard let windowScene = scene as? UIWindowScene else { continue }
+            for window in windowScene.windows {
+                window.semanticContentAttribute = semantic
+                window.rootViewController?.view.semanticContentAttribute = semantic
+            }
         }
     }
     @Published public var mapStyle: MapDisplayStyle {
         didSet { store.mapStyle = mapStyle }
     }
     @Published public var mapSource: MapSource {
-        didSet { store.mapSource = mapSource }
+        didSet {
+            store.mapSource = mapSource
+            rebuildCachedRouteMapCoordinates()
+        }
     }
     @Published public var refreshCountdownPreset: RefreshCountdownPreset {
         didSet { store.refreshCountdownPreset = refreshCountdownPreset }
@@ -100,21 +125,58 @@ public final class RelocViewModel: ObservableObject {
             }
         }
     }
-    @Published public var isFreehandDrawing = false
-    @Published public var routeWaypoints: [RouteWaypoint] = []
-    @Published public var plannedRoutePoints: [RoutePoint] = []
+    @Published public var isFreehandDrawing = false {
+        didSet {
+            if !isFreehandDrawing {
+                isFreehandAppending = false
+            }
+        }
+    }
+    @Published public var isFreehandAppending = false
+    @Published public var activeSavedRouteID: UUID? = nil
+    @Published public var routeWaypoints: [RouteWaypoint] = [] {
+        didSet { rebuildCachedRouteMapCoordinates() }
+    }
+    @Published public var plannedRoutePoints: [RoutePoint] = [] {
+        didSet { rebuildCachedRouteMapCoordinates() }
+    }
     @Published public var plannedRouteDistanceMeters: Double = 0
     @Published public var isPlanningRoute = false
     @Published public var routePlanningNotice: String?
     @Published public var importedRouteTitle: String?
     @Published public var pendingCameraFocus: CLLocationCoordinate2D?
     private var freehandBasePoints: [RoutePoint] = []
-    private var previousFreehandBasePoints: [RoutePoint]?
+    private var freehandUndoStack: [[RoutePoint]] = []
+    private var isCurrentRouteImportedGPX = false
+    private var importedGPXWaypoints: [RouteWaypoint] = []
+    private var cachedRouteMapPolyline: [CLLocationCoordinate2D] = []
+    private var cachedRouteMapWaypoints: [CLLocationCoordinate2D] = []
     public var isCurrentRouteFreehand: Bool {
         routeCreationMode == .freehand || !freehandBasePoints.isEmpty
     }
     public var canUndoFreehandRoute: Bool {
-        !freehandBasePoints.isEmpty || previousFreehandBasePoints != nil
+        !freehandBasePoints.isEmpty || !freehandUndoStack.isEmpty
+    }
+    public var canContinueFreehandRoute: Bool {
+        !isRouteSessionActive && !freehandBasePoints.isEmpty
+    }
+    public var freehandContinuationHeadMapCoordinate: CLLocationCoordinate2D? {
+        guard isFreehandDrawing, isFreehandAppending, let first = freehandBasePoints.first else {
+            return nil
+        }
+        return toMapCoordinate(first.coordinate)
+    }
+    public var freehandContinuationTailMapCoordinate: CLLocationCoordinate2D? {
+        guard isFreehandDrawing, isFreehandAppending, freehandBasePoints.count >= 2 else {
+            return nil
+        }
+        if freehandBasePoints.count >= 3,
+           let first = freehandBasePoints.first,
+           let last = freehandBasePoints.last,
+           RouteGeometry.distanceMeters(from: first, to: last) < 2.5 {
+            return toMapCoordinate(freehandBasePoints[freehandBasePoints.count - 2].coordinate)
+        }
+        return freehandBasePoints.last.map { toMapCoordinate($0.coordinate) }
     }
     @Published public var routePreset: RouteTransportPreset {
         didSet {
@@ -132,7 +194,7 @@ public final class RelocViewModel: ObservableObject {
     }
     @Published public var routeSpeedMps: Double {
         didSet {
-            store.routeSpeedMps = routeSpeedMps
+            scheduleSpeedPersistence()
             session?.setTrajectorySpeed(routeSpeedMps)
         }
     }
@@ -177,7 +239,7 @@ public final class RelocViewModel: ObservableObject {
     // MARK: - Joystick (Free-Roam) Simulation State
     @Published public var joystickSpeedMps: Double {
         didSet {
-            store.joystickSpeedMps = joystickSpeedMps
+            scheduleSpeedPersistence()
             session?.setJoystickSpeed(joystickSpeedMps)
         }
     }
@@ -216,6 +278,8 @@ public final class RelocViewModel: ObservableObject {
     private var routePlanningTask: Task<Void, Never>?
     private var routePlanningGeneration: Int = 0
     private var suppressRouteReplan = false
+    private var speedPersistTask: Task<Void, Never>?
+    private var incomingURLTask: Task<Void, Never>?
     private var subscriptionPulseTask: Task<Void, Never>?
     private var lockWatchdogTask: Task<Void, Never>?
     private var postRefreshRecoveryTask: Task<Void, Never>?
@@ -232,6 +296,7 @@ public final class RelocViewModel: ObservableObject {
     private let autoReconnectCooldownSeconds: TimeInterval = 90.0
     private var loggedReducedAccuracyForSession = false
     private var restoreTask: Task<Void, Never>?
+    private var restoreNoticeTask: Task<Void, Never>?
     private var isRestoreRefreshGuideActive = false
     private var lastRestoreAuthStatus: CLAuthorizationStatus = .notDetermined
     private var geocodeTask: Task<Void, Never>?
@@ -353,7 +418,7 @@ public final class RelocViewModel: ObservableObject {
                    self.snapshot.isRunning,
                    !self.isAccessoryLocationConfirmed,
                    !self.isLocationRefreshGuideActive {
-                    self.events.append(ProtocolEvent(
+                    self.appendEvent(ProtocolEvent(
                         name: "network_offline_lock_boost",
                         detail: "{\"event\":\"network_offline_lock_boost\"}"
                     ))
@@ -379,10 +444,7 @@ public final class RelocViewModel: ObservableObject {
             } else {
                 detailText = "{\"event\":\"\(event)\"}"
             }
-            self.events.append(ProtocolEvent(name: event, detail: detailText))
-            if self.events.count > 500 {
-                self.events.removeFirst(self.events.count - 500)
-            }
+            self.appendEvent(ProtocolEvent(name: event, detail: detailText))
         }
 
         self.keepAlive.onLocationUpdate = { [weak self] loc in
@@ -393,10 +455,6 @@ public final class RelocViewModel: ObservableObject {
         self.keepAlive.onAuthorizationChange = { [weak self] status, accuracy in
             guard let self else { return }
             self.coreLocation.syncAuthorization(status: status, accuracy: accuracy)
-        }
-
-        self.keepAlive.onForegroundResume = { [weak self] in
-            self?.handleAppEnteredForeground()
         }
 
         self.coreLocation.onTelemetryUpdate = { [weak self] telemetry in
@@ -411,13 +469,6 @@ public final class RelocViewModel: ObservableObject {
             .store(in: &cancellables)
 
         NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)
-            .receive(on: RunLoop.main)
-            .sink { [weak self] _ in
-                self?.handleAppEnteredForeground()
-            }
-            .store(in: &cancellables)
-
-        NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
                 self?.handleAppEnteredForeground()
@@ -449,6 +500,29 @@ public final class RelocViewModel: ObservableObject {
         reverseGeocode(wgsLocation: targetLocation)
     }
 
+    deinit {
+        networkPathMonitor.cancel()
+    }
+
+    private func appendEvent(_ event: ProtocolEvent) {
+        events.append(event)
+        if events.count > 500 {
+            events.removeFirst(events.count - 500)
+        }
+    }
+
+    private func scheduleSpeedPersistence() {
+        speedPersistTask?.cancel()
+        let routeSpeed = routeSpeedMps
+        let joySpeed = joystickSpeedMps
+        speedPersistTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.store.routeSpeedMps = routeSpeed
+            self.store.joystickSpeedMps = joySpeed
+        }
+    }
+
     private func handleAppEnteredForeground() {
         isAppInForeground = true
         if let pending = pendingBackgroundSnapshot {
@@ -470,6 +544,8 @@ public final class RelocViewModel: ObservableObject {
             if isLocationRefreshGuideActive && !LocationRefreshPresenter.shared.isActive {
                 handleRefreshGuideClosed()
             }
+        } else if isRestoreRefreshGuideActive && !LocationRefreshPresenter.shared.isActive {
+            handleRefreshGuideClosed()
         }
     }
 
@@ -505,22 +581,38 @@ public final class RelocViewModel: ObservableObject {
         name: String? = nil,
         address: String? = nil
     ) {
-        let wgs: CLLocationCoordinate2D
-        if !isPureWGS84 && gcj02CorrectionEnabled && CoordinateTransform.shouldApplyGCJ02(
-            lat: searchCoord.latitude,
-            lon: searchCoord.longitude,
-            isoCountryCode: isoCountryCode
-        ) {
-            wgs = CoordinateTransform.gcj02ToWGS84(lat: searchCoord.latitude, lon: searchCoord.longitude)
-        } else {
-            wgs = searchCoord
-        }
+        let wgs = resolveSearchCoordinateToWGS84(
+            searchCoord,
+            isoCountryCode: isoCountryCode,
+            isPureWGS84: isPureWGS84
+        )
         selectWGSLocation(
             TargetLocation(latitude: wgs.latitude, longitude: wgs.longitude, altitude: inspectedLocation.altitude),
             name: name,
             address: address,
             resolveAltitude: true
         )
+    }
+
+    private func resolveSearchCoordinateToWGS84(
+        _ searchCoord: CLLocationCoordinate2D,
+        isoCountryCode: String?,
+        isPureWGS84: Bool
+    ) -> CLLocationCoordinate2D {
+        guard !isPureWGS84 && gcj02CorrectionEnabled else { return searchCoord }
+        if let code = isoCountryCode?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
+           !code.isEmpty,
+           code != "CN" {
+            return searchCoord
+        }
+        // Let gcj02ToWGS84 validate Mainland China membership in canonical WGS-84 space so
+        // border POIs near Shenzhen/HK or Zhuhai/Macau whose GCJ-02 shift crosses a polygon edge invert cleanly.
+        return CoordinateTransform.gcj02ToWGS84(lat: searchCoord.latitude, lon: searchCoord.longitude)
+    }
+
+    private func rebuildCachedRouteMapCoordinates() {
+        cachedRouteMapPolyline = plannedRoutePoints.map { toMapCoordinate($0.coordinate) }
+        cachedRouteMapWaypoints = routeWaypoints.map { toMapCoordinate($0.coordinate) }
     }
 
     public var activeMapCoordinate: CLLocationCoordinate2D {
@@ -541,6 +633,21 @@ public final class RelocViewModel: ObservableObject {
         return toMapCoordinate(CLLocationCoordinate2D(latitude: targetLocation.latitude, longitude: targetLocation.longitude))
     }
 
+    /// Forward movement heading (0° = North, clockwise) for rotating the internal map arrow
+    /// during trajectory simulation, joystick motion, or route start preview.
+    public var activeHeadingDegrees: Double? {
+        if isRouteSessionActive, let prog = trajectoryProgress {
+            return prog.bearingDegrees
+        }
+        if isJoystickSessionActive, let prog = joystickProgress {
+            return prog.headingDegrees
+        }
+        if controlMode == .route, routeStartPreviewCoordinate != nil, plannedRoutePoints.count >= 2 {
+            return RouteGeometry.sampleBearing(along: plannedRoutePoints, atProgress: routeStartProgress)
+        }
+        return nil
+    }
+
     /// Preview pin coordinate along the planned polyline when starting from mid-route (`routeStartProgress > 0`).
     public var routeStartPreviewCoordinate: CLLocationCoordinate2D? {
         guard controlMode == .route,
@@ -555,12 +662,12 @@ public final class RelocViewModel: ObservableObject {
 
     public var routeMapPolylineCoordinates: [CLLocationCoordinate2D] {
         guard controlMode == .route || isRouteSessionActive else { return [] }
-        return plannedRoutePoints.map { toMapCoordinate($0.coordinate) }
+        return cachedRouteMapPolyline
     }
 
     public var routeMapWaypointCoordinates: [CLLocationCoordinate2D] {
         guard controlMode == .route || isRouteSessionActive else { return [] }
-        return routeWaypoints.map { toMapCoordinate($0.coordinate) }
+        return cachedRouteMapWaypoints
     }
 
     public var canDragRouteWaypoints: Bool {
@@ -607,16 +714,11 @@ public final class RelocViewModel: ObservableObject {
         name: String? = nil
     ) {
         guard !isRouteSessionActive else { return }
-        let wgs: CLLocationCoordinate2D
-        if !isPureWGS84 && gcj02CorrectionEnabled && CoordinateTransform.shouldApplyGCJ02(
-            lat: searchCoord.latitude,
-            lon: searchCoord.longitude,
-            isoCountryCode: isoCountryCode
-        ) {
-            wgs = CoordinateTransform.gcj02ToWGS84(lat: searchCoord.latitude, lon: searchCoord.longitude)
-        } else {
-            wgs = searchCoord
-        }
+        let wgs = resolveSearchCoordinateToWGS84(
+            searchCoord,
+            isoCountryCode: isoCountryCode,
+            isPureWGS84: isPureWGS84
+        )
         let defaultName = name?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedName = (defaultName?.isEmpty == false)
             ? defaultName!
@@ -651,12 +753,15 @@ public final class RelocViewModel: ObservableObject {
         guard !isRouteSessionActive else { return }
         if !freehandBasePoints.isEmpty {
             freehandBasePoints = []
-            previousFreehandBasePoints = nil
+            freehandUndoStack = []
+            isCurrentRouteImportedGPX = false
+            importedGPXWaypoints = []
             importedRouteTitle = nil
             routeWaypoints = []
             plannedRoutePoints = []
             plannedRouteDistanceMeters = 0
         }
+        activeSavedRouteID = nil
         routeCreationMode = .road
         let wp = RouteWaypoint(
             name: name,
@@ -674,10 +779,39 @@ public final class RelocViewModel: ObservableObject {
         }
     }
 
-    public func beginFreehandDrawing() {
+    private func pushFreehandUndoSnapshot(_ points: [RoutePoint]) {
+        guard !points.isEmpty else { return }
+        freehandUndoStack.append(points)
+        if freehandUndoStack.count > 20 {
+            freehandUndoStack.removeFirst(freehandUndoStack.count - 20)
+        }
+    }
+
+    public func beginFreehandDrawing(append: Bool = false) {
         guard !isRouteSessionActive else { return }
         controlMode = .route
         routeCreationMode = .freehand
+        isFreehandAppending = append && !freehandBasePoints.isEmpty
+        isFreehandDrawing = true
+    }
+
+    public func resetFreehandStrokeForRedraw() {
+        guard !isRouteSessionActive else { return }
+        routePlanningTask?.cancel()
+        routePlanningTask = nil
+        isPlanningRoute = false
+        pushFreehandUndoSnapshot(freehandBasePoints)
+        freehandBasePoints = []
+        isCurrentRouteImportedGPX = false
+        importedGPXWaypoints = []
+        importedRouteTitle = nil
+        activeSavedRouteID = nil
+        routeWaypoints = []
+        plannedRoutePoints = []
+        plannedRouteDistanceMeters = 0
+        routeStartProgress = 0.0
+        routePlanningNotice = nil
+        isFreehandAppending = false
         isFreehandDrawing = true
     }
 
@@ -685,36 +819,55 @@ public final class RelocViewModel: ObservableObject {
         isFreehandDrawing = false
     }
 
-    /// Commits a user-drawn map-coordinate stroke as a smooth freehand trajectory.
+    /// Commits a user-drawn map-coordinate stroke as a smooth freehand trajectory,
+    /// either starting a new path or appending onto the previous stroke's tail.
     public func commitFreehandStroke(mapCoordinates: [CLLocationCoordinate2D]) {
         guard !isRouteSessionActive else { return }
         let wgsCoords = mapCoordinates.map { fromMapCoordinate($0) }
-        guard let result = FreehandRouteProcessor.processStroke(
-            rawCoordinates: wgsCoords,
-            defaultAltitude: inspectedLocation.altitude,
-            preferredLoopMode: routeLoopMode
-        ) else {
-            return
+        let shouldAppend = isFreehandAppending && !freehandBasePoints.isEmpty
+        let result: FreehandRouteResult?
+        if shouldAppend {
+            result = FreehandRouteProcessor.appendStroke(
+                to: freehandBasePoints,
+                rawCoordinates: wgsCoords,
+                defaultAltitude: inspectedLocation.altitude,
+                preferredLoopMode: routeLoopMode
+            )
+        } else {
+            result = FreehandRouteProcessor.processStroke(
+                rawCoordinates: wgsCoords,
+                defaultAltitude: inspectedLocation.altitude,
+                preferredLoopMode: routeLoopMode
+            )
         }
+        guard let result else { return }
 
         routePlanningTask?.cancel()
         routePlanningGeneration += 1
         let gen = routePlanningGeneration
 
-        if !freehandBasePoints.isEmpty {
-            previousFreehandBasePoints = freehandBasePoints
-        }
+        pushFreehandUndoSnapshot(freehandBasePoints)
         freehandBasePoints = result.basePoints
+        isCurrentRouteImportedGPX = false
+        importedGPXWaypoints = []
         importedRouteTitle = nil
-        isFreehandDrawing = false
+        activeSavedRouteID = nil
         routeCreationMode = .freehand
         routePlanningNotice = nil
         routeStartProgress = 0.0
 
-        if result.isClosedLoop && routeLoopMode != .loop {
-            suppressRouteReplan = true
-            routeLoopMode = .loop
-            suppressRouteReplan = false
+        if result.detectedClosedLoop {
+            if routeLoopMode != .loop {
+                suppressRouteReplan = true
+                routeLoopMode = .loop
+                suppressRouteReplan = false
+            }
+            isFreehandDrawing = false
+            isFreehandAppending = false
+        } else {
+            // Stay in drawing mode ready to continue from the tail after 2-finger panning/zooming.
+            isFreehandDrawing = true
+            isFreehandAppending = true
         }
 
         applyFreehandPoints(result.points, closed: result.isClosedLoop)
@@ -726,6 +879,7 @@ public final class RelocViewModel: ObservableObject {
             guard !Task.isCancelled,
                   let self,
                   !self.isRouteSessionActive,
+                  !self.isCurrentRouteImportedGPX,
                   self.routePlanningGeneration == gen,
                   !self.freehandBasePoints.isEmpty else {
                 return
@@ -737,16 +891,40 @@ public final class RelocViewModel: ObservableObject {
         }
     }
 
+    private func buildExactPolyline(from base: [RoutePoint], closed: Bool) -> [RoutePoint] {
+        guard base.count >= 2 else { return base }
+        if closed,
+           let first = base.first,
+           let last = base.last,
+           RouteGeometry.distanceMeters(from: first, to: last) > 1.0 {
+            return base + [first]
+        }
+        return base
+    }
+
     private func rebuildFreehandRouteForLoopMode() {
         guard !freehandBasePoints.isEmpty else { return }
         let closed = routeLoopMode == .loop
-        let rebuilt = FreehandRouteProcessor.buildPolyline(fromBase: freehandBasePoints, closed: closed)
-        applyFreehandPoints(rebuilt, closed: closed)
+        if isCurrentRouteImportedGPX {
+            let rebuilt = buildExactPolyline(from: freehandBasePoints, closed: closed)
+            applyFreehandPoints(rebuilt, closed: closed, customWaypoints: importedGPXWaypoints)
+        } else {
+            let rebuilt = FreehandRouteProcessor.buildPolyline(fromBase: freehandBasePoints, closed: closed)
+            applyFreehandPoints(rebuilt, closed: closed)
+        }
     }
 
-    private func applyFreehandPoints(_ points: [RoutePoint], closed: Bool) {
+    private func applyFreehandPoints(
+        _ points: [RoutePoint],
+        closed: Bool,
+        customWaypoints: [RouteWaypoint]? = nil
+    ) {
         plannedRoutePoints = points
         plannedRouteDistanceMeters = RouteGeometry.totalDistance(of: points)
+        if let customWaypoints, !customWaypoints.isEmpty {
+            routeWaypoints = customWaypoints
+            return
+        }
         guard let first = points.first, let last = points.last else {
             routeWaypoints = []
             return
@@ -772,13 +950,18 @@ public final class RelocViewModel: ObservableObject {
 
     public func undoLastRouteWaypoint() {
         guard !isRouteSessionActive else { return }
-        if !freehandBasePoints.isEmpty {
+        if !freehandBasePoints.isEmpty || !freehandUndoStack.isEmpty {
             routePlanningTask?.cancel()
             routePlanningTask = nil
             isPlanningRoute = false
-            if let prev = previousFreehandBasePoints {
+            activeSavedRouteID = nil
+            if let prev = freehandUndoStack.popLast(), !prev.isEmpty {
                 freehandBasePoints = prev
-                previousFreehandBasePoints = nil
+                isCurrentRouteImportedGPX = false
+                importedGPXWaypoints = []
+                if isFreehandDrawing {
+                    isFreehandAppending = true
+                }
                 rebuildFreehandRouteForLoopMode()
             } else {
                 clearRoute()
@@ -786,6 +969,7 @@ public final class RelocViewModel: ObservableObject {
             return
         }
         guard !routeWaypoints.isEmpty else { return }
+        activeSavedRouteID = nil
         routeWaypoints.removeLast()
         if routeWaypoints.count >= 2 {
             replanCurrentRoute()
@@ -818,8 +1002,12 @@ public final class RelocViewModel: ObservableObject {
         routePlanningTask = nil
         isPlanningRoute = false
         freehandBasePoints = []
-        previousFreehandBasePoints = nil
+        freehandUndoStack = []
+        isFreehandAppending = false
+        isCurrentRouteImportedGPX = false
+        importedGPXWaypoints = []
         importedRouteTitle = nil
+        activeSavedRouteID = nil
         routeWaypoints = []
         plannedRoutePoints = []
         plannedRouteDistanceMeters = 0
@@ -886,6 +1074,7 @@ public final class RelocViewModel: ObservableObject {
             targetLaps: effectiveRouteTargetLaps
         )
         savedRoutes.insert(route, at: 0)
+        activeSavedRouteID = route.id
         store.saveSavedRoutes(savedRoutes)
         RelocAppShortcuts.updateAppShortcutParameters()
     }
@@ -900,6 +1089,9 @@ public final class RelocViewModel: ObservableObject {
 
     public func deleteSavedRoute(id: UUID) {
         savedRoutes.removeAll { $0.id == id }
+        if activeSavedRouteID == id {
+            activeSavedRouteID = nil
+        }
         store.saveSavedRoutes(savedRoutes)
         RelocAppShortcuts.updateAppShortcutParameters()
     }
@@ -913,10 +1105,14 @@ public final class RelocViewModel: ObservableObject {
         defer { suppressRouteReplan = false }
         controlMode = .route
         isFreehandDrawing = false
+        isFreehandAppending = false
         routeCreationMode = route.isFreehand ? .freehand : .road
         freehandBasePoints = route.isFreehand ? route.points : []
-        previousFreehandBasePoints = nil
+        isCurrentRouteImportedGPX = route.isFreehand
+        importedGPXWaypoints = route.isFreehand ? route.waypoints : []
+        freehandUndoStack = []
         importedRouteTitle = route.isFreehand ? route.name : nil
+        activeSavedRouteID = route.id
         routeWaypoints = route.waypoints
         plannedRoutePoints = route.points
         plannedRouteDistanceMeters = route.totalDistanceMeters
@@ -941,13 +1137,15 @@ public final class RelocViewModel: ObservableObject {
     /// Imports a `.gpx` file (track, route, or waypoint) into Reloc without overwriting coordinates via road routing.
     @discardableResult
     public func importGPXFile(from url: URL) -> Bool {
-        guard !isRouteSessionActive else {
+        defer { cleanupImportedCopyIfOwned(url) }
+        guard !isRouteSessionActive && !isJoystickSessionActive else {
             alertMessage = L10n.tr("gpx.error.stop_session_first")
             return false
         }
         do {
             let result = try GPXCodec.parse(fileURL: url, defaultAltitude: inspectedLocation.altitude)
             if result.isSinglePoint, let pt = result.points.first {
+                selectedTab = 0
                 controlMode = .fixed
                 isFreehandDrawing = false
                 selectWGSLocation(
@@ -959,16 +1157,24 @@ public final class RelocViewModel: ObservableObject {
                 return true
             }
 
+            guard !snapshot.isRunning else {
+                alertMessage = L10n.tr("gpx.error.stop_session_first")
+                return false
+            }
+
             routePlanningTask?.cancel()
             routePlanningGeneration += 1
             let gen = routePlanningGeneration
 
-            if !freehandBasePoints.isEmpty {
-                previousFreehandBasePoints = freehandBasePoints
-            }
+            pushFreehandUndoSnapshot(freehandBasePoints)
+            selectedTab = 0
             controlMode = .route
             isFreehandDrawing = false
+            isFreehandAppending = false
+            activeSavedRouteID = nil
             routeCreationMode = .freehand
+            isCurrentRouteImportedGPX = true
+            importedGPXWaypoints = result.waypoints
             freehandBasePoints = result.points
             importedRouteTitle = result.name
             routePlanningNotice = nil
@@ -980,23 +1186,29 @@ public final class RelocViewModel: ObservableObject {
             suppressRouteReplan = false
 
             let activeClosed = routeLoopMode == .loop
-            let finalPoints = FreehandRouteProcessor.buildPolyline(fromBase: result.points, closed: activeClosed)
-            applyFreehandPoints(finalPoints, closed: activeClosed)
+            let finalPoints = buildExactPolyline(from: result.points, closed: activeClosed)
+            applyFreehandPoints(finalPoints, closed: activeClosed, customWaypoints: result.waypoints)
             if let first = finalPoints.first {
                 pendingCameraFocus = toMapCoordinate(first.coordinate)
             }
 
             if !result.hasElevation {
                 let snapshotBase = freehandBasePoints
+                let snapshotWaypoints = result.waypoints
                 routePlanningTask = Task { @MainActor [weak self] in
                     let enrichedBase = await RoadRoutePlanner.enrichElevationProfile(for: snapshotBase)
-                    guard !Task.isCancelled, let self, self.routePlanningGeneration == gen, !self.freehandBasePoints.isEmpty else {
+                    guard !Task.isCancelled,
+                          let self,
+                          !self.isRouteSessionActive,
+                          !self.snapshot.isRunning,
+                          self.routePlanningGeneration == gen,
+                          !self.freehandBasePoints.isEmpty else {
                         return
                     }
                     self.freehandBasePoints = enrichedBase
                     let closed = self.routeLoopMode == .loop
-                    let rebuilt = FreehandRouteProcessor.buildPolyline(fromBase: enrichedBase, closed: closed)
-                    self.applyFreehandPoints(rebuilt, closed: closed)
+                    let rebuilt = self.buildExactPolyline(from: enrichedBase, closed: closed)
+                    self.applyFreehandPoints(rebuilt, closed: closed, customWaypoints: snapshotWaypoints)
                 }
             }
             return true
@@ -1086,6 +1298,7 @@ public final class RelocViewModel: ObservableObject {
     /// Imports a Reloc JSON backup archive, merging favorites and routes non-destructively without duplicates.
     @discardableResult
     public func importBackupArchive(from url: URL) -> RelocBackupImportSummary? {
+        defer { cleanupImportedCopyIfOwned(url) }
         do {
             let archive = try RelocBackupCodec.decode(fileURL: url)
             var addedFavorites = 0
@@ -1163,14 +1376,112 @@ public final class RelocViewModel: ObservableObject {
         }
     }
 
-    /// Auto-dispatches an imported file URL to JSON backup restore or GPX import based on file extension / content.
+    /// Auto-dispatches an imported file URL to JSON backup restore or GPX import based on extension and content sniffing.
     @discardableResult
     public func importDataFile(from url: URL) -> Bool {
         let ext = url.pathExtension.lowercased()
         if ext == "json" {
             return importBackupArchive(from: url) != nil
         }
+        if ext == "gpx" {
+            return importGPXFile(from: url)
+        }
+        if looksLikeJSONFile(url) {
+            return importBackupArchive(from: url) != nil
+        }
         return importGPXFile(from: url)
+    }
+
+    /// Imports any pending files that iOS copied into `Documents/Inbox` (e.g. via Share Sheet / "Open in Reloc")
+    /// including cold launches before SwiftUI attaches `.onOpenURL`.
+    public func processPendingInboxFiles() {
+        let fm = FileManager.default
+        guard let docsDir = fm.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
+        let inboxDir = docsDir.appendingPathComponent("Inbox", isDirectory: true)
+        guard let items = try? fm.contentsOfDirectory(
+            at: inboxDir,
+            includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ), !items.isEmpty else {
+            return
+        }
+        let files = items
+            .filter { (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true }
+            .sorted { a, b in
+                let da = (try? a.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                let db = (try? b.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                return da < db
+            }
+        for fileURL in files {
+            importIncomingFile(from: fileURL)
+        }
+    }
+
+    private func importIncomingFile(from url: URL) {
+        if isOwnedInboxOrStagingFile(url) && !FileManager.default.fileExists(atPath: url.path) {
+            return
+        }
+        if importDataFile(from: url) {
+            RelocTheme.hapticSuccess()
+        }
+    }
+
+    private func isOwnedInboxOrStagingFile(_ url: URL) -> Bool {
+        let stdPath = url.resolvingSymlinksInPath().standardizedFileURL.path
+        let fm = FileManager.default
+        let stagingPrefix = fm.temporaryDirectory
+            .appendingPathComponent("RelocImport", isDirectory: true)
+            .resolvingSymlinksInPath()
+            .standardizedFileURL
+            .path
+        if stdPath.hasPrefix(stagingPrefix + "/") {
+            return true
+        }
+        if let docsDir = fm.urls(for: .documentDirectory, in: .userDomainMask).first {
+            let inboxPrefix = docsDir
+                .appendingPathComponent("Inbox", isDirectory: true)
+                .resolvingSymlinksInPath()
+                .standardizedFileURL
+                .path
+            if stdPath.hasPrefix(inboxPrefix + "/") {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func cleanupImportedCopyIfOwned(_ url: URL) {
+        guard isOwnedInboxOrStagingFile(url) else { return }
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    private func looksLikeJSONFile(_ url: URL) -> Bool {
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer {
+            if accessed {
+                url.stopAccessingSecurityScopedResource()
+            }
+        }
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? handle.close() }
+        let prefix = (try? handle.read(upToCount: 64)) ?? Data()
+        var idx = prefix.startIndex
+        // Skip optional UTF-8 BOM (EF BB BF)
+        if prefix.count >= 3,
+           prefix[idx] == 0xEF,
+           prefix[prefix.index(idx, offsetBy: 1)] == 0xBB,
+           prefix[prefix.index(idx, offsetBy: 2)] == 0xBF {
+            idx = prefix.index(idx, offsetBy: 3)
+        }
+        while idx < prefix.endIndex {
+            let b = prefix[idx]
+            if b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D {
+                idx = prefix.index(after: idx)
+                continue
+            }
+            return b == UInt8(ascii: "{") || b == UInt8(ascii: "[")
+        }
+        return false
     }
 
     public func toggleTrajectoryPause() {
@@ -1315,6 +1626,9 @@ public final class RelocViewModel: ObservableObject {
             var updated = targetLocation
             updated.altitude = altitude
             targetLocation = updated
+            if isJoystickSessionActive {
+                session?.updateJoystickAltitude(altitude)
+            }
             if snapshot.isRunning {
                 persistRecoveryRecord()
             }
@@ -1383,7 +1697,7 @@ public final class RelocViewModel: ObservableObject {
             guard let self else { return }
 
             // 1. Try system CLGeocoder first (strict 2.0s non-blocking timeout so China GeoServices never hangs on overseas coords).
-            if let resolved = await self.reverseGeocodeWithCLGeocoder(wgsLocation: wgsLocation, timeoutSeconds: 2.0) {
+            if let resolved = await self.reverseGeocodeWithCLGeocoder(wgsLocation: wgsLocation, timeoutSeconds: 2.0, generation: gen) {
                 guard !Task.isCancelled, self.geocodeGeneration == gen else { return }
                 self.selectedPlaceName = resolved.title
                 self.selectedPlaceAddress = resolved.address
@@ -1417,7 +1731,8 @@ public final class RelocViewModel: ObservableObject {
 
     private func reverseGeocodeWithCLGeocoder(
         wgsLocation: TargetLocation,
-        timeoutSeconds: TimeInterval
+        timeoutSeconds: TimeInterval,
+        generation: Int
     ) async -> (title: String, address: String)? {
         let clLoc = CLLocation(latitude: wgsLocation.latitude, longitude: wgsLocation.longitude)
         let geocoder = self.geocoder
@@ -1434,12 +1749,14 @@ public final class RelocViewModel: ObservableObject {
                 }
             }
 
-            DispatchQueue.main.asyncAfter(deadline: .now() + timeoutSeconds) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + timeoutSeconds) { [weak self] in
                 lock.lock()
                 let stillPending = !resumed
                 lock.unlock()
                 if stillPending {
-                    geocoder.cancelGeocode()
+                    if self?.geocodeGeneration == generation {
+                        geocoder.cancelGeocode()
+                    }
                     finish(nil)
                 }
             }
@@ -1465,6 +1782,16 @@ public final class RelocViewModel: ObservableObject {
         }
     }
 
+    private static func cleanGeocodeComponent(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        // OSM Nominatim occasionally returns semicolon-delimited multi-script variants (e.g. "美国;美國").
+        let primary = raw
+            .split(separator: ";")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first(where: { !$0.isEmpty })
+        return primary
+    }
+
     private func reverseGeocodeWithNominatim(
         wgsLocation: TargetLocation
     ) async -> (title: String, address: String)? {
@@ -1485,16 +1812,21 @@ public final class RelocViewModel: ObservableObject {
                 return nil
             }
             let addrDict = json["address"] as? [String: Any] ?? [:]
-            let name = (json["name"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-                ?? (addrDict["road"] as? String)
-                ?? (addrDict["neighbourhood"] as? String)
-                ?? (addrDict["suburb"] as? String)
-                ?? (addrDict["city"] as? String)
-                ?? (addrDict["town"] as? String)
-                ?? (addrDict["county"] as? String)
-                ?? (addrDict["state"] as? String)
+            let name = Self.cleanGeocodeComponent(json["name"] as? String)
+                ?? Self.cleanGeocodeComponent(addrDict["road"] as? String)
+                ?? Self.cleanGeocodeComponent(addrDict["neighbourhood"] as? String)
+                ?? Self.cleanGeocodeComponent(addrDict["suburb"] as? String)
+                ?? Self.cleanGeocodeComponent(addrDict["city"] as? String)
+                ?? Self.cleanGeocodeComponent(addrDict["town"] as? String)
+                ?? Self.cleanGeocodeComponent(addrDict["county"] as? String)
+                ?? Self.cleanGeocodeComponent(addrDict["state"] as? String)
 
-            let displayName = (json["display_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawDisplay = (json["display_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let displayName = rawDisplay.map { text in
+                text.split(separator: ",")
+                    .compactMap { Self.cleanGeocodeComponent(String($0)) }
+                    .joined(separator: ", ")
+            }
             let parts = [
                 addrDict["country"] as? String,
                 addrDict["state"] as? String,
@@ -1502,8 +1834,8 @@ public final class RelocViewModel: ObservableObject {
                 (addrDict["suburb"] as? String) ?? (addrDict["neighbourhood"] as? String),
                 addrDict["road"] as? String,
                 addrDict["house_number"] as? String,
-            ].compactMap { $0 }.reduce(into: [String]()) { acc, item in
-                if !item.isEmpty && !acc.contains(item) { acc.append(item) }
+            ].compactMap { Self.cleanGeocodeComponent($0) }.reduce(into: [String]()) { acc, item in
+                if !acc.contains(item) { acc.append(item) }
             }
 
             let resolvedTitle = name ?? displayName ?? String(format: "%.5f, %.5f", wgsLocation.latitude, wgsLocation.longitude)
@@ -1754,10 +2086,7 @@ public final class RelocViewModel: ObservableObject {
             onEvent: { [weak self] event in
                 Task { @MainActor in
                     guard let self, self.session?.id == sessionID else { return }
-                    self.events.append(event)
-                    if self.events.count > 500 {
-                        self.events.removeFirst(self.events.count - 500)
-                    }
+                    self.appendEvent(event)
                 }
             },
             onSnapshot: { [weak self] snap in
@@ -1791,7 +2120,12 @@ public final class RelocViewModel: ObservableObject {
                         self.cancelTriggerTasks()
                         self.keepAlive.stop()
                         self.coreLocation.setExternalFeedActive(false)
-                        self.interruptedSession = self.store.loadInterruptedSession()
+                        if snap.lastError == nil {
+                            self.store.saveInterruptedSession(nil)
+                            self.interruptedSession = nil
+                        } else {
+                            self.interruptedSession = self.store.loadInterruptedSession()
+                        }
                         if !self.isRestoringRealLocation {
                             self.coreLocation.stop()
                         }
@@ -1908,6 +2242,8 @@ public final class RelocViewModel: ObservableObject {
     private func cancelRestoreRecovery() {
         restoreTask?.cancel()
         restoreTask = nil
+        restoreNoticeTask?.cancel()
+        restoreNoticeTask = nil
         isRestoringRealLocation = false
         needsRestoreLocationRefresh = false
         realLocationRestoredNotice = false
@@ -1919,6 +2255,8 @@ public final class RelocViewModel: ObservableObject {
 
     private func beginRealLocationRecovery() {
         restoreTask?.cancel()
+        restoreNoticeTask?.cancel()
+        restoreNoticeTask = nil
         isRestoringRealLocation = true
         needsRestoreLocationRefresh = false
         realLocationRestoredNotice = false
@@ -1932,7 +2270,7 @@ public final class RelocViewModel: ObservableObject {
             // Actively request fresh internal GNSS/Wi-Fi/Cell fix so `locationd` flushes the cached accessory fix.
             self.coreLocation.requestAndStart()
             self.coreLocation.pulseForAccessoryLock(requestSingleFix: true)
-            self.events.append(ProtocolEvent(
+            self.appendEvent(ProtocolEvent(
                 name: "real_location_recovery_started",
                 detail: "{\"event\":\"real_location_recovery_started\"}"
             ))
@@ -2094,7 +2432,7 @@ public final class RelocViewModel: ObservableObject {
                 try? await Task.sleep(nanoseconds: delayNs)
                 guard !Task.isCancelled, let self, self.snapshot.isRunning else { return }
                 if !self.snapshot.activeSentences.isEmpty { return }
-                self.events.append(ProtocolEvent(
+                self.appendEvent(ProtocolEvent(
                     name: "auto_subscription_pulse",
                     detail: "{\"event\":\"auto_subscription_pulse\",\"attempt\":\(attempt),\"mode\":\"\(attempt < 3 ? "nudge" : "pulse")\"}"
                 ))
@@ -2111,7 +2449,7 @@ public final class RelocViewModel: ObservableObject {
 
             if self.canTriggerAutoReconnect() {
                 self.lastAutoReconnectAt = ProcessInfo.processInfo.systemUptime
-                self.events.append(ProtocolEvent(
+                self.appendEvent(ProtocolEvent(
                     name: "auto_subscription_reconnect",
                     detail: "{\"event\":\"auto_subscription_reconnect\"}"
                 ))
@@ -2184,7 +2522,7 @@ public final class RelocViewModel: ObservableObject {
                       self.snapshot.isRunning,
                       !self.isLocationRefreshGuideActive,
                       self.snapshot.activeSentences.isEmpty else { return }
-                self.events.append(ProtocolEvent(
+                self.appendEvent(ProtocolEvent(
                     name: "auto_subscription_recovery_after_stop",
                     detail: "{\"event\":\"auto_subscription_recovery_after_stop\"}"
                 ))
@@ -2202,7 +2540,7 @@ public final class RelocViewModel: ObservableObject {
             try? await Task.sleep(nanoseconds: 2_000_000_000)
             guard !Task.isCancelled, let self, self.snapshot.isRunning else { return }
             if !self.isAccessoryLocationConfirmed {
-                self.events.append(ProtocolEvent(
+                self.appendEvent(ProtocolEvent(
                     name: "auto_lock_nudge",
                     detail: "{\"event\":\"auto_lock_nudge\"}"
                 ))
@@ -2267,7 +2605,7 @@ public final class RelocViewModel: ObservableObject {
                 realLocationRestoredNotice = true
                 coreLocation.stop()
                 RelocTheme.hapticSuccess()
-                events.append(ProtocolEvent(
+                appendEvent(ProtocolEvent(
                     name: "real_location_restored",
                     detail: String(format: "{\"event\":\"real_location_restored\",\"lat\":%.5f,\"lon\":%.5f,\"accuracy_m\":%.1f}", telemetry.latitude, telemetry.longitude, telemetry.horizontalAccuracy)
                 ))
@@ -2281,9 +2619,11 @@ public final class RelocViewModel: ObservableObject {
                         headline: L10n.tr("pip.finish.restored.headline")
                     )
                 }
-                Task { @MainActor [weak self] in
+                restoreNoticeTask?.cancel()
+                restoreNoticeTask = Task { @MainActor [weak self] in
                     try? await Task.sleep(nanoseconds: 4_000_000_000)
-                    self?.realLocationRestoredNotice = false
+                    guard !Task.isCancelled, let self else { return }
+                    self.realLocationRestoredNotice = false
                 }
             }
             return
@@ -2298,7 +2638,7 @@ public final class RelocViewModel: ObservableObject {
         }
         if coreLocation.isReducedAccuracy && !loggedReducedAccuracyForSession {
             loggedReducedAccuracyForSession = true
-            events.append(ProtocolEvent(
+            appendEvent(ProtocolEvent(
                 name: "reduced_accuracy_detected",
                 detail: "{\"event\":\"reduced_accuracy_detected\"}",
                 isError: true
@@ -2346,21 +2686,25 @@ public final class RelocViewModel: ObservableObject {
         }
 
         // Tight distance thresholds prevent stale dead-reckoned pins from falsely confirming a route.
+        // Use the live (unthrottled) progress while backgrounded so high-speed driving/cycling
+        // doesn't fall back to a stale foreground speed and falsely trigger lock loss.
         let maxDistanceMeters: Double
         if isRouteSessionActive {
             let waitingForLock = session?.isTrajectoryWaitingForLock() ?? true
+            let liveProg = pendingBackgroundTrajectoryProgress ?? trajectoryProgress
             if waitingForLock {
                 maxDistanceMeters = 25.0
-            } else if let prog = trajectoryProgress, !prog.isPaused && !prog.isCompleted {
+            } else if let prog = liveProg, !prog.isPaused && !prog.isCompleted {
                 maxDistanceMeters = max(35.0, prog.currentSpeedMps * 3.5)
             } else {
                 maxDistanceMeters = 50.0
             }
         } else if isJoystickSessionActive {
             let waitingForLock = session?.isTrajectoryWaitingForLock() ?? true
+            let liveJoy = pendingBackgroundJoystickProgress ?? joystickProgress
             if waitingForLock {
                 maxDistanceMeters = 25.0
-            } else if let joy = joystickProgress, joy.isMoving {
+            } else if let joy = liveJoy, joy.isMoving {
                 maxDistanceMeters = max(40.0, joy.currentSpeedMps * 3.5)
             } else {
                 maxDistanceMeters = 55.0
@@ -2399,7 +2743,7 @@ public final class RelocViewModel: ObservableObject {
                 lockWatchdogTask = nil
                 keepAlive.endTransientBackgroundBridge()
                 RelocTheme.hapticSuccess()
-                events.append(ProtocolEvent(
+                appendEvent(ProtocolEvent(
                     name: "accessory_location_confirmed",
                     detail: String(format: "{\"event\":\"accessory_location_confirmed\",\"distance_m\":%.1f,\"accuracy_m\":%.1f,\"vert_acc_m\":%.1f,\"alt_m\":%.1f}", distance, telemetry.horizontalAccuracy, telemetry.verticalAccuracy, telemetry.altitude)
                 ))
@@ -2419,7 +2763,7 @@ public final class RelocViewModel: ObservableObject {
                 // Mid-session lock drift or `CLNmeaScreener` dead-reckoning freeze: hold trajectory,
                 // burst valid NMEA, and surface refresh banner immediately if screening blocked updates.
                 let reason = isDeadReckoningFrozen ? "dead_reckoning_screening_block" : "coordinate_drift"
-                events.append(ProtocolEvent(
+                appendEvent(ProtocolEvent(
                     name: "accessory_lock_lost",
                     detail: String(format: "{\"event\":\"accessory_lock_lost\",\"reason\":\"%@\",\"distance_m\":%.1f,\"vert_acc_m\":%.1f}", reason, distance, telemetry.verticalAccuracy),
                     isError: isDeadReckoningFrozen
@@ -2434,7 +2778,7 @@ public final class RelocViewModel: ObservableObject {
             updateInjectionPhase()
         } else if !confirmed && isDeadReckoningFrozen && !needsLocationServiceRefresh && !isLocationRefreshGuideActive {
             needsLocationServiceRefresh = true
-            events.append(ProtocolEvent(
+            appendEvent(ProtocolEvent(
                 name: "accessory_screening_blocked",
                 detail: String(format: "{\"event\":\"accessory_screening_blocked\",\"distance_m\":%.1f,\"vert_acc_m\":%.1f}", distance, telemetry.verticalAccuracy),
                 isError: true
@@ -2486,7 +2830,8 @@ public final class RelocViewModel: ObservableObject {
     }
 
     private func handleRefreshGuideClosed() {
-        let wasActive = isLocationRefreshGuideActive
+        let wasInjectionGuide = isLocationRefreshGuideActive
+        let wasRestoreGuide = isRestoreRefreshGuideActive
         isLocationRefreshGuideActive = false
         isRestoreRefreshGuideActive = false
         locationRefreshSawDisabled = false
@@ -2494,12 +2839,22 @@ public final class RelocViewModel: ObservableObject {
         refreshCountdownTask = nil
         postRefreshRecoveryTask?.cancel()
         postRefreshRecoveryTask = nil
-        if wasActive && snapshot.isRunning && !isAccessoryLocationConfirmed {
-            if snapshot.activeSentences.isEmpty {
-                handleSessionAuthenticated(forceRestartLocation: false)
-            } else {
-                scheduleLockWatchdog()
+        if wasInjectionGuide && snapshot.isRunning {
+            keepAlive.endTransientBackgroundBridge()
+            if !isAccessoryLocationConfirmed {
+                if snapshot.activeSentences.isEmpty {
+                    handleSessionAuthenticated(forceRestartLocation: false)
+                } else {
+                    scheduleLockWatchdog()
+                }
             }
+        }
+        if wasRestoreGuide && !snapshot.isRunning {
+            restoreTask?.cancel()
+            restoreTask = nil
+            isRestoringRealLocation = false
+            needsRestoreLocationRefresh = false
+            coreLocation.stop()
         }
     }
 
@@ -2514,7 +2869,7 @@ public final class RelocViewModel: ObservableObject {
             guard !Task.isCancelled, let self, self.snapshot.isRunning, self.isLocationRefreshGuideActive else { return }
             if self.isAccessoryLocationConfirmed { return }
             if self.snapshot.activeSentences.isEmpty {
-                self.events.append(ProtocolEvent(
+                self.appendEvent(ProtocolEvent(
                     name: "post_refresh_wake_subscription",
                     detail: "{\"event\":\"post_refresh_wake_subscription\"}"
                 ))
@@ -2534,7 +2889,7 @@ public final class RelocViewModel: ObservableObject {
             guard !Task.isCancelled, self.snapshot.isRunning, self.isLocationRefreshGuideActive else { return }
             if self.isAccessoryLocationConfirmed { return }
             if self.snapshot.activeSentences.isEmpty {
-                self.events.append(ProtocolEvent(
+                self.appendEvent(ProtocolEvent(
                     name: "post_refresh_soft_reconnect",
                     detail: "{\"event\":\"post_refresh_soft_reconnect\"}"
                 ))
@@ -2809,6 +3164,11 @@ public final class RelocViewModel: ObservableObject {
     private func stopSessionForImmediateSwitch() async {
         guard snapshot.isRunning else { return }
         cancelTriggerTasks()
+        if isLocationRefreshGuideActive || isRestoreRefreshGuideActive {
+            isLocationRefreshGuideActive = false
+            isRestoreRefreshGuideActive = false
+            LocationRefreshPresenter.shared.teardown()
+        }
         let activeSession = session
         session = nil
         pendingBackgroundSnapshot = nil
@@ -2931,7 +3291,7 @@ public final class RelocViewModel: ObservableObject {
     public func handleIncomingURL(_ url: URL) {
         if url.isFileURL {
             Task { @MainActor [weak self] in
-                self?.importDataFile(from: url)
+                self?.importIncomingFile(from: url)
             }
             return
         }
@@ -2944,7 +3304,8 @@ public final class RelocViewModel: ObservableObject {
         }
         let autoRefresh = (param("refresh")?.lowercased() ?? "1") != "0"
 
-        Task { @MainActor [weak self] in
+        incomingURLTask?.cancel()
+        incomingURLTask = Task { @MainActor [weak self] in
             guard let self else { return }
             switch action {
             case "stop":
@@ -2985,8 +3346,10 @@ public final class RelocViewModel: ObservableObject {
                     subtitle: nil,
                     resolveAltitude: parsedAlt == nil
                 )
+                guard !Task.isCancelled else { return }
                 if autoRefresh {
                     await self.waitForShortcutAuthReady(timeoutSeconds: 2.5)
+                    guard !Task.isCancelled else { return }
                     if self.snapshot.isRunning {
                         self.launchOneTapLocationRefresh()
                     }
@@ -2998,22 +3361,33 @@ public final class RelocViewModel: ObservableObject {
                     routeName: param("name"),
                     speedOverrideMps: speedOverride
                 )
+                guard !Task.isCancelled else { return }
                 if !started {
                     self.alertMessage = L10n.tr("intent.error.route_not_found")
                     return
                 }
                 if autoRefresh {
                     await self.waitForShortcutAuthReady(timeoutSeconds: 2.5)
+                    guard !Task.isCancelled else { return }
                     if self.snapshot.isRunning {
                         self.launchOneTapLocationRefresh()
                     }
                 }
             case "favorite":
+                let idParam = param("id")?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let nameParam = param("name")?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let hasExplicitFilter = (idParam?.isEmpty == false) || (nameParam?.isEmpty == false)
                 let fav: FavoriteLocation? = {
-                    if let idStr = param("id"), let uuid = UUID(uuidString: idStr) {
-                        return self.favorites.first(where: { $0.id == uuid })
+                    if let idStr = idParam, !idStr.isEmpty {
+                        if let uuid = UUID(uuidString: idStr) {
+                            return self.favorites.first(where: { $0.id == uuid })
+                        }
+                        return nil
                     }
-                    if let name = param("name")?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+                    if let name = nameParam, !name.isEmpty {
+                        if let exact = self.favorites.first(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame }) {
+                            return exact
+                        }
                         return self.favorites.first(where: { $0.name.localizedCaseInsensitiveContains(name) })
                     }
                     return self.favorites.first
@@ -3024,12 +3398,16 @@ public final class RelocViewModel: ObservableObject {
                         name: fav.name,
                         subtitle: fav.subtitle
                     )
+                    guard !Task.isCancelled else { return }
                     if autoRefresh {
                         await self.waitForShortcutAuthReady(timeoutSeconds: 2.5)
+                        guard !Task.isCancelled else { return }
                         if self.snapshot.isRunning {
                             self.launchOneTapLocationRefresh()
                         }
                     }
+                } else if hasExplicitFilter {
+                    self.alertMessage = L10n.tr("places.search.empty")
                 }
             default:
                 break

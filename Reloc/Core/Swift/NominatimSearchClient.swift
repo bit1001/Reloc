@@ -63,16 +63,19 @@ public enum NominatimSearchClient {
            region.center.longitude.isFinite,
            region.span.latitudeDelta > 0,
            region.span.longitudeDelta > 0 {
+            let clampedCenterLat = min(84.9, max(-84.9, region.center.latitude))
             let halfLat = min(15.0, max(0.05, region.span.latitudeDelta * 1.5))
             let halfLon = min(20.0, max(0.05, region.span.longitudeDelta * 1.5))
             let left = max(-180.0, region.center.longitude - halfLon)
             let right = min(180.0, region.center.longitude + halfLon)
-            let top = min(85.0, region.center.latitude + halfLat)
-            let bottom = max(-85.0, region.center.latitude - halfLat)
-            items.append(URLQueryItem(
-                name: "viewbox",
-                value: String(format: "%.5f,%.5f,%.5f,%.5f", left, top, right, bottom)
-            ))
+            let top = min(85.0, clampedCenterLat + halfLat)
+            let bottom = max(-85.0, clampedCenterLat - halfLat)
+            if left < right && bottom < top {
+                items.append(URLQueryItem(
+                    name: "viewbox",
+                    value: String(format: "%.5f,%.5f,%.5f,%.5f", left, top, right, bottom)
+                ))
+            }
         }
         comps?.queryItems = items
         guard let url = comps?.url else { return [] }
@@ -109,16 +112,29 @@ public enum NominatimSearchClient {
                   (-180.0...180.0).contains(lon) else {
                 continue
             }
-            let rawName = (item["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let displayName = (item["display_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanVariant: (String) -> String? = { segment in
+                segment.split(separator: ";")
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .first(where: { !$0.isEmpty })
+            }
+            let rawName = (item["name"] as? String).flatMap(cleanVariant)
+            let displayName = (item["display_name"] as? String).map { raw in
+                raw.split(separator: ",")
+                    .compactMap { cleanVariant(String($0)) }
+                    .joined(separator: ", ")
+            }
             let addrDict = item["address"] as? [String: Any]
             let isoCountry = (addrDict?["country_code"] as? String)?.uppercased()
 
             let primaryName: String
             if let rawName, !rawName.isEmpty {
                 primaryName = rawName
-            } else if let displayName, let firstSeg = displayName.split(separator: ",").first {
-                primaryName = String(firstSeg).trimmingCharacters(in: .whitespacesAndNewlines)
+            } else if let displayName,
+                      let firstNonEmpty = displayName
+                          .split(separator: ",")
+                          .map({ $0.trimmingCharacters(in: .whitespacesAndNewlines) })
+                          .first(where: { !$0.isEmpty }) {
+                primaryName = firstNonEmpty
             } else {
                 primaryName = String(format: "%.5f, %.5f", lat, lon)
             }

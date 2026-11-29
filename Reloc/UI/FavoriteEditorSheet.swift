@@ -37,8 +37,8 @@ struct FavoriteEditorSheet: View {
     }
 
     private var parsedValues: (lat: Double, lon: Double, alt: Double)? {
-        guard let lat = Double(latText.trimmingCharacters(in: .whitespaces)),
-              let lon = Double(lonText.trimmingCharacters(in: .whitespaces)),
+        guard let lat = L10n.parseDouble(latText),
+              let lon = L10n.parseDouble(lonText),
               lat.isFinite, lon.isFinite,
               (-90.0...90.0).contains(lat),
               (-180.0...180.0).contains(lon) else {
@@ -48,7 +48,7 @@ struct FavoriteEditorSheet: View {
         let alt: Double
         if altTrimmed.isEmpty {
             alt = favorite.altitude
-        } else if let parsedAlt = Double(altTrimmed), parsedAlt.isFinite, (-500.0...50_000.0).contains(parsedAlt) {
+        } else if let parsedAlt = L10n.parseDouble(altTrimmed), parsedAlt.isFinite, (-500.0...50_000.0).contains(parsedAlt) {
             alt = parsedAlt
         } else {
             return nil
@@ -89,12 +89,12 @@ struct FavoriteEditorSheet: View {
                                         .foregroundStyle(previewTint)
                                 }
                             }
-                            Text(subtitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                 ? "\(latText), \(lonText)"
-                                 : subtitle)
+                            let hasSubtitle = !subtitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            Text(hasSubtitle ? subtitle : "\(latText), \(lonText)")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
+                                .environment(\.layoutDirection, hasSubtitle ? (L10n.isRTL ? .rightToLeft : .leftToRight) : .leftToRight)
                             if !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                                 Text(note)
                                     .font(.caption2)
@@ -106,7 +106,9 @@ struct FavoriteEditorSheet: View {
                         Spacer(minLength: 4)
 
                         Button {
-                            UIPasteboard.general.string = "\(name) (\(latText), \(lonText), \(altText)m)"
+                            let cleanAlt = altText.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let coordStr = cleanAlt.isEmpty ? "\(latText), \(lonText)" : "\(latText), \(lonText), \(cleanAlt)m"
+                            UIPasteboard.general.string = "\(name) (\(coordStr))"
                             RelocTheme.hapticSuccess()
                             copiedToast = true
                             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
@@ -198,6 +200,7 @@ struct FavoriteEditorSheet: View {
                         TextField(L10n.tr("manual.lat.placeholder"), text: $latText)
                             .keyboardType(.numbersAndPunctuation)
                             .font(.subheadline.monospacedDigit())
+                            .environment(\.layoutDirection, .leftToRight)
                     }
                     HStack(spacing: 10) {
                         Text(L10n.tr("intent.param.longitude"))
@@ -208,6 +211,7 @@ struct FavoriteEditorSheet: View {
                         TextField(L10n.tr("manual.lon.placeholder"), text: $lonText)
                             .keyboardType(.numbersAndPunctuation)
                             .font(.subheadline.monospacedDigit())
+                            .environment(\.layoutDirection, .leftToRight)
                     }
                     HStack(spacing: 10) {
                         Text(L10n.tr("intent.param.altitude"))
@@ -218,6 +222,7 @@ struct FavoriteEditorSheet: View {
                         TextField(L10n.tr("manual.alt.placeholder"), text: $altText)
                             .keyboardType(.numbersAndPunctuation)
                             .font(.subheadline.monospacedDigit())
+                            .environment(\.layoutDirection, .leftToRight)
                     }
                 } header: {
                     Text(L10n.tr("manual.section.header"))
@@ -261,8 +266,8 @@ struct FavoriteEditorSheet: View {
                 }
             }
             .relocOnChange(of: datum) { newDatum in
-                guard let lat = Double(latText.trimmingCharacters(in: .whitespaces)),
-                      let lon = Double(lonText.trimmingCharacters(in: .whitespaces)),
+                guard let lat = L10n.parseDouble(latText),
+                      let lon = L10n.parseDouble(lonText),
                       lat.isFinite, lon.isFinite,
                       (-90.0...90.0).contains(lat),
                       (-180.0...180.0).contains(lon) else { return }

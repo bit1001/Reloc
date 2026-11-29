@@ -33,16 +33,20 @@ final class FreehandStrokeRecognizer: UIGestureRecognizer {
         delaysTouchesEnded = false
     }
 
+    private var isLockedAgainstTwoFinger: Bool {
+        hasCommittedStroke && totalPathLengthPt >= 14.0
+    }
+
     override func canBePrevented(by preventingGestureRecognizer: UIGestureRecognizer) -> Bool {
         if preventingGestureRecognizer === twoFingerPan || preventingGestureRecognizer === twoFingerPinch {
-            return !hasCommittedStroke
+            return !isLockedAgainstTwoFinger
         }
         return false
     }
 
     override func canPrevent(_ preventedGestureRecognizer: UIGestureRecognizer) -> Bool {
         if preventedGestureRecognizer === twoFingerPan || preventedGestureRecognizer === twoFingerPinch {
-            return hasCommittedStroke
+            return isLockedAgainstTwoFinger
         }
         return true
     }
@@ -71,8 +75,10 @@ final class FreehandStrokeRecognizer: UIGestureRecognizer {
             if !hasCommittedStroke || totalPathLengthPt < 14.0 {
                 if hasCommittedStroke {
                     onStrokeCancelled?()
+                    state = .cancelled
+                } else {
+                    state = .failed
                 }
-                state = .failed
             } else {
                 // Ignore accidental second-finger palm/edge graze mid-stroke.
                 for t in touches where t !== trackedTouch {
@@ -101,8 +107,10 @@ final class FreehandStrokeRecognizer: UIGestureRecognizer {
         if allActive.count > 1 && (!hasCommittedStroke || totalPathLengthPt < 14.0) {
             if hasCommittedStroke {
                 onStrokeCancelled?()
+                state = .cancelled
+            } else {
+                state = .failed
             }
-            state = .failed
             return
         }
 
@@ -171,6 +179,7 @@ final class FreehandStrokeRecognizer: UIGestureRecognizer {
 /// or cancel touches, while forwarding 2-finger pinch & pan cleanly to the underlying map.
 final class FreehandDrawingOverlayView: UIView, UIGestureRecognizerDelegate {
     var convertPointToCoordinate: ((CGPoint) -> CLLocationCoordinate2D)?
+    var convertCoordinateToPoint: ((CLLocationCoordinate2D) -> CGPoint)?
     var onFinishStroke: (([CLLocationCoordinate2D]) -> Void)?
     var onTwoFingerPan: ((UIPanGestureRecognizer) -> Void)?
     var onTwoFingerPinch: ((UIPinchGestureRecognizer) -> Void)?
@@ -185,13 +194,19 @@ final class FreehandDrawingOverlayView: UIView, UIGestureRecognizerDelegate {
             if !isDrawingEnabled {
                 clearDraftStroke()
             }
+            refreshAnchorOverlay()
         }
     }
+
+    private var continuationHeadCoordinate: CLLocationCoordinate2D?
+    private var continuationTailCoordinate: CLLocationCoordinate2D?
 
     private let casingLayer = CAShapeLayer()
     private let strokeLayer = CAShapeLayer()
     private let startHaloLayer = CAShapeLayer()
     private let startDotLayer = CAShapeLayer()
+    private let tailHaloLayer = CAShapeLayer()
+    private let tailDotLayer = CAShapeLayer()
 
     private var screenPoints: [CGPoint] = []
     private var coordinates: [CLLocationCoordinate2D] = []
@@ -204,6 +219,7 @@ final class FreehandDrawingOverlayView: UIView, UIGestureRecognizerDelegate {
 
     override init(frame: CGRect) {
         super.init(frame: frame)
+        semanticContentAttribute = .forceLeftToRight
         setup()
     }
 
@@ -241,6 +257,18 @@ final class FreehandDrawingOverlayView: UIView, UIGestureRecognizerDelegate {
         startDotLayer.lineWidth = 2.5
         startDotLayer.isHidden = true
         layer.addSublayer(startDotLayer)
+
+        tailHaloLayer.fillColor = UIColor(RelocTheme.accent).withAlphaComponent(0.24).cgColor
+        tailHaloLayer.strokeColor = UIColor(RelocTheme.accent).withAlphaComponent(0.55).cgColor
+        tailHaloLayer.lineWidth = 1.5
+        tailHaloLayer.isHidden = true
+        layer.addSublayer(tailHaloLayer)
+
+        tailDotLayer.fillColor = UIColor(RelocTheme.accent).cgColor
+        tailDotLayer.strokeColor = UIColor.white.cgColor
+        tailDotLayer.lineWidth = 2.5
+        tailDotLayer.isHidden = true
+        layer.addSublayer(tailDotLayer)
 
         twoFingerPanRecognizer.minimumNumberOfTouches = 2
         twoFingerPanRecognizer.maximumNumberOfTouches = 2
@@ -288,6 +316,40 @@ final class FreehandDrawingOverlayView: UIView, UIGestureRecognizerDelegate {
         strokeLayer.frame = bounds
         startHaloLayer.frame = bounds
         startDotLayer.frame = bounds
+        tailHaloLayer.frame = bounds
+        tailDotLayer.frame = bounds
+        CATransaction.commit()
+        refreshAnchorOverlay()
+    }
+
+    func setContinuationEndpoints(head: CLLocationCoordinate2D?, tail: CLLocationCoordinate2D?) {
+        continuationHeadCoordinate = head
+        continuationTailCoordinate = tail
+        refreshAnchorOverlay()
+    }
+
+    func refreshAnchorOverlay() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        guard isDrawingEnabled,
+              let tail = continuationTailCoordinate,
+              CLLocationCoordinate2DIsValid(tail),
+              let pt = convertCoordinateToPoint?(tail),
+              pt.x.isFinite, pt.y.isFinite,
+              bounds.insetBy(dx: -40, dy: -40).contains(pt) else {
+            tailHaloLayer.path = nil
+            tailHaloLayer.isHidden = true
+            tailDotLayer.path = nil
+            tailDotLayer.isHidden = true
+            CATransaction.commit()
+            return
+        }
+        let haloR: CGFloat = 15.0
+        tailHaloLayer.path = UIBezierPath(ovalIn: CGRect(x: pt.x - haloR, y: pt.y - haloR, width: haloR * 2, height: haloR * 2)).cgPath
+        tailHaloLayer.isHidden = false
+        let dotR: CGFloat = 6.5
+        tailDotLayer.path = UIBezierPath(ovalIn: CGRect(x: pt.x - dotR, y: pt.y - dotR, width: dotR * 2, height: dotR * 2)).cgPath
+        tailDotLayer.isHidden = false
         CATransaction.commit()
     }
 
@@ -319,19 +381,37 @@ final class FreehandDrawingOverlayView: UIView, UIGestureRecognizerDelegate {
         lastTwoFingerInteractionAt = CACurrentMediaTime()
         clearDraftStroke()
         onTwoFingerPan?(gesture)
+        refreshAnchorOverlay()
     }
 
     @objc private func handleTwoFingerPinch(_ gesture: UIPinchGestureRecognizer) {
         lastTwoFingerInteractionAt = CACurrentMediaTime()
         clearDraftStroke()
         onTwoFingerPinch?(gesture)
+        refreshAnchorOverlay()
     }
 
     private func beginStroke(at pt: CGPoint) {
         guard let coord = convertPointToCoordinate?(pt),
-              coord.latitude.isFinite, coord.longitude.isFinite else { return }
-        screenPoints = [pt]
-        coordinates = [coord]
+              CLLocationCoordinate2DIsValid(coord) else { return }
+        if let tailCoord = continuationTailCoordinate,
+           CLLocationCoordinate2DIsValid(tailCoord),
+           let tailPt = convertCoordinateToPoint?(tailCoord),
+           tailPt.x.isFinite, tailPt.y.isFinite {
+            let distToTail = hypot(pt.x - tailPt.x, pt.y - tailPt.y)
+            if distToTail <= 36.0 {
+                // Snap magnetically right onto the previous stroke's tail.
+                screenPoints = [tailPt]
+                coordinates = [tailCoord]
+            } else {
+                // Bridge visually from the previous tail to the user's touch point.
+                screenPoints = [tailPt, pt]
+                coordinates = [tailCoord, coord]
+            }
+        } else {
+            screenPoints = [pt]
+            coordinates = [coord]
+        }
         screenLengthPt = 0
         renderDraftStroke(snappedToStart: false)
     }
@@ -343,23 +423,33 @@ final class FreehandDrawingOverlayView: UIView, UIGestureRecognizerDelegate {
                 let step = hypot(pt.x - last.x, pt.y - last.y)
                 if step >= 3.5 {
                     let coord = convert(pt)
-                    guard coord.latitude.isFinite, coord.longitude.isFinite else { continue }
+                    guard CLLocationCoordinate2DIsValid(coord) else { continue }
                     screenPoints.append(pt)
                     coordinates.append(coord)
                     screenLengthPt += step
                 }
             } else {
                 let coord = convert(pt)
-                guard coord.latitude.isFinite, coord.longitude.isFinite else { continue }
+                guard CLLocationCoordinate2DIsValid(coord) else { continue }
                 screenPoints = [pt]
                 coordinates = [coord]
             }
         }
-        let nearStart: Bool = {
-            guard let first = screenPoints.first, let latest = pts.last, screenLengthPt >= 60.0 else { return false }
-            return hypot(latest.x - first.x, latest.y - first.y) <= 32.0
+        let loopTargetPt: CGPoint? = {
+            if let headCoord = continuationHeadCoordinate,
+               CLLocationCoordinate2DIsValid(headCoord),
+               let headPt = convertCoordinateToPoint?(headCoord),
+               headPt.x.isFinite, headPt.y.isFinite {
+                return headPt
+            }
+            return screenPoints.first
         }()
-        renderDraftStroke(snappedToStart: nearStart)
+        let minLoopLen: CGFloat = (continuationHeadCoordinate != nil) ? 24.0 : 60.0
+        let nearStart: Bool = {
+            guard let target = loopTargetPt, let latest = pts.last, screenLengthPt >= minLoopLen else { return false }
+            return hypot(latest.x - target.x, latest.y - target.y) <= 32.0
+        }()
+        renderDraftStroke(snappedToStart: nearStart, loopTargetPoint: loopTargetPt)
     }
 
     private func finishStroke(endPoint: CGPoint?, totalPathLengthPt: CGFloat) {
@@ -369,7 +459,7 @@ final class FreehandDrawingOverlayView: UIView, UIGestureRecognizerDelegate {
             let step = hypot(pt.x - last.x, pt.y - last.y)
             if step >= 1.5 {
                 let coord = convert(pt)
-                if coord.latitude.isFinite && coord.longitude.isFinite {
+                if CLLocationCoordinate2DIsValid(coord) {
                     screenPoints.append(pt)
                     coordinates.append(coord)
                     screenLengthPt += step
@@ -400,7 +490,8 @@ final class FreehandDrawingOverlayView: UIView, UIGestureRecognizerDelegate {
         CATransaction.commit()
     }
 
-    private func renderDraftStroke(snappedToStart: Bool) {
+    private func renderDraftStroke(snappedToStart: Bool, loopTargetPoint: CGPoint? = nil) {
+        let anchorStart = loopTargetPoint ?? screenPoints.first
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         if screenPoints.count >= 2 {
@@ -418,8 +509,8 @@ final class FreehandDrawingOverlayView: UIView, UIGestureRecognizerDelegate {
                 }
                 path.addLine(to: screenPoints[screenPoints.count - 1])
             }
-            if snappedToStart {
-                path.addLine(to: screenPoints[0])
+            if snappedToStart, let anchorStart {
+                path.addLine(to: anchorStart)
             }
             casingLayer.path = path
             strokeLayer.path = path
@@ -428,15 +519,15 @@ final class FreehandDrawingOverlayView: UIView, UIGestureRecognizerDelegate {
             casingLayer.path = nil
             strokeLayer.path = nil
         }
-        if let first = screenPoints.first {
+        if let dotCenter = anchorStart {
             let radius: CGFloat = snappedToStart ? 9.5 : 6.5
-            let dotRect = CGRect(x: first.x - radius, y: first.y - radius, width: radius * 2, height: radius * 2)
+            let dotRect = CGRect(x: dotCenter.x - radius, y: dotCenter.y - radius, width: radius * 2, height: radius * 2)
             startDotLayer.path = UIBezierPath(ovalIn: dotRect).cgPath
             startDotLayer.isHidden = false
 
             if snappedToStart {
                 let haloR: CGFloat = 19.0
-                let haloRect = CGRect(x: first.x - haloR, y: first.y - haloR, width: haloR * 2, height: haloR * 2)
+                let haloRect = CGRect(x: dotCenter.x - haloR, y: dotCenter.y - haloR, width: haloR * 2, height: haloR * 2)
                 startHaloLayer.path = UIBezierPath(ovalIn: haloRect).cgPath
                 startHaloLayer.isHidden = false
             } else {

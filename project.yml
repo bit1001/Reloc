@@ -8,6 +8,7 @@ options:
     - zh-Hant
     - ja
     - ko
+    - ar
   deploymentTarget:
     iOS: "16.0"
   xcodeVersion: "15.0"
@@ -40,11 +41,11 @@ targets:
       path: Reloc/Info.plist
       properties:
         CFBundleDisplayName: Reloc
-        CFBundleShortVersionString: "1.0.6"
-        CFBundleVersion: "7"
+        CFBundleShortVersionString: "1.0.7"
+        CFBundleVersion: "8"
         LSRequiresIPhoneOS: true
-        LSSupportsOpeningDocumentsInPlace: true
-        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: false
+        UIFileSharingEnabled: false
         UIApplicationSupportsIndirectInputEvents: true
         UILaunchScreen: {}
         UIRequiresFullScreen: true
@@ -71,6 +72,11 @@ targets:
             LSHandlerRank: Alternate
             LSItemContentTypes:
               - com.topografix.gpx
+              - public.xml
+          - CFBundleTypeName: Reloc Backup
+            LSHandlerRank: Alternate
+            LSItemContentTypes:
+              - public.json
         UTImportedTypeDeclarations:
           - UTTypeIdentifier: com.topografix.gpx
             UTTypeDescription: GPS Exchange Format (GPX)

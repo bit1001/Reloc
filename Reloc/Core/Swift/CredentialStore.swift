@@ -361,7 +361,10 @@ public final class CredentialStore {
 
     public var appLanguage: AppLanguage {
         get { defaults.string(forKey: Keys.language).flatMap(AppLanguage.init) ?? .system }
-        set { defaults.set(newValue.rawValue, forKey: Keys.language) }
+        set {
+            defaults.set(newValue.rawValue, forKey: Keys.language)
+            L10n.invalidateCache()
+        }
     }
 
     public var mapStyle: MapDisplayStyle {
@@ -462,16 +465,51 @@ public final class CredentialStore {
         set { defaults.set(newValue.rawValue, forKey: Keys.refreshCountdownPreset) }
     }
 
+    private static let savedRoutesLock = NSLock()
+
+    private static func savedRoutesFileURL() -> URL? {
+        let fm = FileManager.default
+        guard let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        let dir = appSupport.appendingPathComponent("Reloc", isDirectory: true)
+        if !fm.fileExists(atPath: dir.path) {
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        return dir.appendingPathComponent("saved_routes.json", isDirectory: false)
+    }
+
     public func loadSavedRoutes() -> [SavedRoute] {
-        guard let data = defaults.data(forKey: Keys.savedRoutes),
-              let decoded = try? JSONDecoder().decode([SavedRoute].self, from: data) else {
+        Self.savedRoutesLock.lock()
+        defer { Self.savedRoutesLock.unlock() }
+        let decoder = JSONDecoder()
+        if let fileURL = Self.savedRoutesFileURL(),
+           let data = try? Data(contentsOf: fileURL),
+           let decoded = try? decoder.decode([SavedRoute].self, from: data) {
+            return decoded
+        }
+        // Seamless one-time migration from legacy UserDefaults storage to avoid the 4 MB cfprefsd cap.
+        guard let legacyData = defaults.data(forKey: Keys.savedRoutes),
+              let decoded = try? decoder.decode([SavedRoute].self, from: legacyData) else {
             return []
+        }
+        if let fileURL = Self.savedRoutesFileURL(),
+           (try? legacyData.write(to: fileURL, options: .atomic)) != nil {
+            defaults.removeObject(forKey: Keys.savedRoutes)
         }
         return decoded
     }
 
     public func saveSavedRoutes(_ routes: [SavedRoute]) {
-        if let encoded = try? JSONEncoder().encode(routes) {
+        guard let encoded = try? JSONEncoder().encode(routes) else { return }
+        Self.savedRoutesLock.lock()
+        defer { Self.savedRoutesLock.unlock() }
+        if let fileURL = Self.savedRoutesFileURL(),
+           (try? encoded.write(to: fileURL, options: .atomic)) != nil {
+            if defaults.object(forKey: Keys.savedRoutes) != nil {
+                defaults.removeObject(forKey: Keys.savedRoutes)
+            }
+        } else {
             defaults.set(encoded, forKey: Keys.savedRoutes)
         }
     }
@@ -781,24 +819,65 @@ public enum RelocBackupCodec {
                 fileURL.stopAccessingSecurityScopedResource()
             }
         }
-        let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path)
-        if let size = (attrs?[.size] as? NSNumber)?.intValue, size > maxImportBytes {
-            throw RelocBackupError.fileTooLarge
-        }
-        let data: Data
-        do {
-            data = try Data(contentsOf: fileURL, options: .mappedIfSafe)
-        } catch {
-            throw RelocBackupError.unreadableFile
-        }
+        let data = try readBackupData(from: fileURL)
         return try decode(data: data)
     }
 
-    public static func writeTemporaryBackupFile(data: Data, date: Date = Date()) throws -> URL {
+    private static func readBackupData(from fileURL: URL) throws -> Data {
+        func loadDirect(_ url: URL) throws -> Data {
+            let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+            if let size = (attrs?[.size] as? NSNumber)?.intValue, size > maxImportBytes {
+                throw RelocBackupError.fileTooLarge
+            }
+            let data = try Data(contentsOf: url)
+            if data.count > maxImportBytes {
+                throw RelocBackupError.fileTooLarge
+            }
+            return data
+        }
+
+        do {
+            return try loadDirect(fileURL)
+        } catch let backupErr as RelocBackupError {
+            throw backupErr
+        } catch {
+            var coordError: NSError?
+            var result: Result<Data, Error>?
+            let coordinator = NSFileCoordinator()
+            coordinator.coordinate(readingItemAt: fileURL, options: [], error: &coordError) { readableURL in
+                do {
+                    result = .success(try loadDirect(readableURL))
+                } catch {
+                    result = .failure(error)
+                }
+            }
+            if let result {
+                switch result {
+                case .success(let data):
+                    return data
+                case .failure(let err as RelocBackupError):
+                    throw err
+                case .failure:
+                    throw RelocBackupError.unreadableFile
+                }
+            }
+            throw RelocBackupError.unreadableFile
+        }
+    }
+
+    private static let filenameDateFormatterLock = NSLock()
+    private static let filenameDateFormatter: DateFormatter = {
         let df = DateFormatter()
         df.locale = Locale(identifier: "en_US_POSIX")
         df.dateFormat = "yyyyMMdd_HHmm"
-        let filename = "Reloc_Backup_\(df.string(from: date)).json"
+        return df
+    }()
+
+    public static func writeTemporaryBackupFile(data: Data, date: Date = Date()) throws -> URL {
+        filenameDateFormatterLock.lock()
+        let stamp = filenameDateFormatter.string(from: date)
+        filenameDateFormatterLock.unlock()
+        let filename = "Reloc_Backup_\(stamp).json"
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("RelocBackupExport", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let url = dir.appendingPathComponent(filename)

@@ -37,6 +37,8 @@ struct AntiSnapbackRulesSheet: View {
                         .font(.system(.caption, design: .monospaced))
                         .foregroundStyle(.primary)
                         .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .environment(\.layoutDirection, .leftToRight)
                         .padding(.vertical, 4)
                 }
 
@@ -80,7 +82,7 @@ struct AntiSnapbackRulesSheet: View {
                                 SettingsIconBadge(systemName: "square.and.arrow.up", color: .indigo)
                             }
                             Spacer()
-                            Image(systemName: "chevron.right")
+                            Image(systemName: "chevron.forward")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.tertiary)
                         }

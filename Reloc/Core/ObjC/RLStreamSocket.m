@@ -24,7 +24,6 @@ static NSError *RLSockError(RLErrorCode code, NSString *message) {
     int _wakePipe[2];
     atomic_bool _closedFlag;
     atomic_bool _nudgedFlag;
-    double _ioDeadline;
     NSMutableData *_readBuffer;
 }
 @end
@@ -137,7 +136,7 @@ static int RLPollFD(int fd, int wakeFD, const atomic_bool *closedFlag, short eve
     }
     if (data.length == 0) return YES;
 
-    _ioDeadline = RLMonotonicNow() + MAX(timeout, 0.1);
+    double ioDeadline = RLMonotonicNow() + MAX(timeout, 0.1);
     const uint8_t *bytes = data.bytes;
     size_t offset = 0;
     size_t total = data.length;
@@ -160,10 +159,10 @@ static int RLPollFD(int fd, int wakeFD, const atomic_bool *closedFlag, short eve
         }
         if (n < 0 && errno == EINTR) continue;
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            int ready = RLPollFD(fd, _wakePipe[0], &_closedFlag, POLLOUT, _ioDeadline);
+            int ready = RLPollFD(fd, _wakePipe[0], &_closedFlag, POLLOUT, ioDeadline);
             if (ready > 0) continue;
             if (ready == 0) {
-                if (RLMonotonicNow() < _ioDeadline) {
+                if (RLMonotonicNow() < ioDeadline) {
                     continue;
                 }
                 if (error) *error = RLSockError(RLErrorSocketTimeout, @"Socket write timed out");
@@ -203,7 +202,7 @@ static int RLPollFD(int fd, int wakeFD, const atomic_bool *closedFlag, short eve
         return nil;
     }
 
-    _ioDeadline = RLMonotonicNow() + MAX(timeout, 0.001);
+    double ioDeadline = RLMonotonicNow() + MAX(timeout, 0.001);
     uint8_t scratch[4096];
 
     while (_readBuffer.length < length) {
@@ -230,12 +229,18 @@ static int RLPollFD(int fd, int wakeFD, const atomic_bool *closedFlag, short eve
         }
         if (errno == EINTR) continue;
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            int ready = RLPollFD(fd, _wakePipe[0], &_closedFlag, POLLIN, _ioDeadline);
+            if (_readBuffer.length == 0 && atomic_exchange(&_nudgedFlag, false)) {
+                if (timedOut) *timedOut = YES;
+                if (error) *error = nil;
+                return nil;
+            }
+            int ready = RLPollFD(fd, _wakePipe[0], &_closedFlag, POLLIN, ioDeadline);
             if (ready > 0) continue;
             if (ready == 0) {
-                if (RLMonotonicNow() >= _ioDeadline ||
+                if (RLMonotonicNow() >= ioDeadline ||
                     (_readBuffer.length == 0 && atomic_exchange(&_nudgedFlag, false))) {
                     if (timedOut) *timedOut = YES;
+                    if (error) *error = nil;
                     return nil;
                 }
                 continue;

@@ -96,6 +96,7 @@ public final class AccessoryLocationSession {
     private var burstMotionPacketsRemaining = 0
     private var pendingReconnectReason: String?
     private var fallbackRealLocation: TargetLocation?
+    private var telemetrySynthesizer = NMEATelemetrySynthesizer()
 
     public let locationBox: LiveLocationBox
     private let trajectoryDriver: TrajectoryDriver?
@@ -360,6 +361,9 @@ public final class AccessoryLocationSession {
             var consecutiveFailures = 0
             while shouldReconnect && !self.isCancelled() {
                 if let wallDeadline, Date() >= wallDeadline { break }
+                self.sleepCondition.lock()
+                self.wakeReconnectRequested = false
+                self.sleepCondition.unlock()
                 var reconnectDelay: TimeInterval = 0.5
                 do {
                     let transport = try RLVirtualAccessoryTransport { [weak self] event, details in
@@ -546,7 +550,6 @@ public final class AccessoryLocationSession {
         }
         sleepCondition.lock()
         defer { sleepCondition.unlock() }
-        wakeReconnectRequested = false
         while !isCancelled() && !wakeReconnectRequested {
             if Date() >= targetDate { break }
             _ = sleepCondition.wait(until: targetDate)
@@ -578,6 +581,7 @@ public final class AccessoryLocationSession {
         stateLock.lock()
         activeLink = link
         activeSocket = socket
+        coreLocationConfirmed = false
         pendingKalmanReset = false
         burstMotionPacketsRemaining = 0
         stateLock.unlock()
@@ -629,7 +633,7 @@ public final class AccessoryLocationSession {
                 if let wallDeadline, Date() >= wallDeadline {
                     break
                 }
-                if !snapshot.authenticated && now >= authDeadline {
+                if !(snapshot.authenticated && snapshot.identified) && now >= authDeadline {
                     throw IAP2LinkError.timeout("Accessory identification/authentication timed out")
                 }
 
@@ -637,10 +641,9 @@ public final class AccessoryLocationSession {
                 // Incoming iAP2 frames, coordinate updates, reconnect requests, and stop() all wake
                 // `poll()` in < 1 ms via the socket or wake pipe.
                 var pollSlice: TimeInterval
-                if !snapshot.authenticated {
+                if !(snapshot.authenticated && snapshot.identified) {
                     pollSlice = min(0.5, max(0.01, authDeadline - now))
                 } else if configuration.mode == .send,
-                          snapshot.identified,
                           !activeSentences.isEmpty {
                     let burstActive = isFastBurstActive(now: now)
                     stateLock.lock()
@@ -727,7 +730,7 @@ public final class AccessoryLocationSession {
                         var minIntervalsMsLog: [String: Int] = [:]
                         for field in fields where (field.identifier == 0x8001 || field.identifier == 0x8002) && field.data.count == 4 {
                             let ms = field.data.withUnsafeBytes { ptr -> UInt32 in
-                                let raw = ptr.load(as: UInt32.self)
+                                let raw = ptr.loadUnaligned(as: UInt32.self)
                                 return UInt32(bigEndian: raw)
                             }
                             let sid = field.identifier - 0x8000
@@ -780,7 +783,7 @@ public final class AccessoryLocationSession {
                         let voidMap = NMEAGenerator.voidLocationSentences()
                         let voidOutgoing = activeSentences.sorted().compactMap { voidMap[$0] }
                         if !voidOutgoing.isEmpty, let voidMsg = try? NMEAGenerator.locationMessage(sentences: voidOutgoing) {
-                            link.sendBestEffort(voidMsg, timeout: 0.2)
+                            try link.send(voidMsg)
                             emitEvent("kalman_reset_void_sent")
                             Thread.sleep(forTimeInterval: 0.05)
                         }
@@ -817,7 +820,7 @@ public final class AccessoryLocationSession {
                                 let voidMap = NMEAGenerator.voidLocationSentences()
                                 let voidOutgoing = activeSentences.sorted().compactMap { voidMap[$0] }
                                 if !voidOutgoing.isEmpty, let voidMsg = try? NMEAGenerator.locationMessage(sentences: voidOutgoing) {
-                                    link.sendBestEffort(voidMsg, timeout: 0.2)
+                                    try link.send(voidMsg)
                                     Thread.sleep(forTimeInterval: 0.04)
                                 }
                             }
@@ -834,16 +837,28 @@ public final class AccessoryLocationSession {
                             }
                         }
 
+                        var frame = telemetrySynthesizer.synthesize(
+                            for: target,
+                            confirmed: confirmed,
+                            microJitterEnabled: jitter
+                        )
+
                         stateLock.lock()
                         if burstMotionPacketsRemaining > 0 {
                             burstMotionPacketsRemaining -= 1
-                            if target.speedKnots == 0 {
-                                target.speedKnots = 0.4
+                            if frame.location.speedKnots < 0.4 {
+                                frame.location.speedKnots = 0.4
                             }
                         }
                         stateLock.unlock()
 
-                        let sentenceMap = try NMEAGenerator.locationSentences(for: target, hdop: 0.5, fixQuality: 2)
+                        let sentenceMap = try NMEAGenerator.locationSentences(
+                            for: frame.location,
+                            hdop: frame.hdop,
+                            fixQuality: 2,
+                            satellites: frame.satellites,
+                            geoidSeparation: frame.geoidSeparation
+                        )
                         let outgoing = due.compactMap { sentenceMap[$0] }
                         let locMsg = try NMEAGenerator.locationMessage(sentences: outgoing)
                         try link.send(locMsg)
@@ -866,9 +881,14 @@ public final class AccessoryLocationSession {
                             || snapshot.packetsAcknowledged % 60 == 0 {
                             emitEvent("location_link_acknowledged", details: [
                                 "count": snapshot.packetsAcknowledged,
-                                "lat": String(format: "%.6f", target.latitude),
-                                "lon": String(format: "%.6f", target.longitude),
-                                "alt": String(format: "%.1f", target.altitude),
+                                "lat": String(format: "%.6f", frame.location.latitude),
+                                "lon": String(format: "%.6f", frame.location.longitude),
+                                "alt": String(format: "%.1f", frame.location.altitude),
+                                "sats": frame.satellites,
+                                "hdop": String(format: "%.1f", frame.hdop),
+                                "geoid": String(format: "%.1f", frame.geoidSeparation),
+                                "spd_kt": String(format: "%.1f", frame.location.speedKnots),
+                                "crs": String(format: "%.1f", frame.location.courseDegrees),
                             ])
                         }
                     }
@@ -882,7 +902,17 @@ public final class AccessoryLocationSession {
                     stateLock.lock()
                     let degradeLoc = fallbackRealLocation ?? locationBox.get()
                     stateLock.unlock()
-                    if let degradedMap = try? NMEAGenerator.locationSentences(for: degradeLoc, hdop: 35.0, fixQuality: 1) {
+                    let degradeGeoid = NMEAGenerator.estimatedGeoidSeparation(
+                        latitude: degradeLoc.latitude,
+                        longitude: degradeLoc.longitude
+                    )
+                    if let degradedMap = try? NMEAGenerator.locationSentences(
+                        for: degradeLoc,
+                        hdop: 35.0,
+                        fixQuality: 1,
+                        satellites: 4,
+                        geoidSeparation: degradeGeoid
+                    ) {
                         let degradedOutgoing = activeSentences.sorted().compactMap { degradedMap[$0] }
                         if !degradedOutgoing.isEmpty,
                            let degradedMsg = try? NMEAGenerator.locationMessage(sentences: degradedOutgoing) {

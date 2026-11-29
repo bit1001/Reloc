@@ -162,6 +162,7 @@ struct PlacesSheet: View {
     @State private var renamingRoute: SavedRoute?
     @State private var renameText = ""
     @State private var copiedItemID: UUID?
+    @State private var pendingStopAndLoadRoute: SavedRoute?
 
     private var normalizedQuery: String {
         searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -272,6 +273,13 @@ struct PlacesSheet: View {
                     tab = 1
                 }
             }
+            .relocOnChange(of: viewModel.favoriteGroups) { groups in
+                if let selected = selectedGroupFilter, !selected.isEmpty, !groups.contains(selected) {
+                    selectedGroupFilter = nil
+                } else if groups.isEmpty && selectedGroupFilter != nil {
+                    selectedGroupFilter = nil
+                }
+            }
             .sheet(item: $editingFavorite) { fav in
                 FavoriteEditorSheet(viewModel: viewModel, favorite: fav)
             }
@@ -289,6 +297,25 @@ struct PlacesSheet: View {
                     }
                     renamingRoute = nil
                 }
+            }
+            .alert(
+                L10n.tr("places.routes.switch_confirm.title"),
+                isPresented: Binding(
+                    get: { pendingStopAndLoadRoute != nil },
+                    set: { if !$0 { pendingStopAndLoadRoute = nil } }
+                ),
+                presenting: pendingStopAndLoadRoute
+            ) { route in
+                Button(L10n.tr("common.cancel"), role: .cancel) {
+                    pendingStopAndLoadRoute = nil
+                }
+                Button(L10n.tr("places.routes.switch_confirm.action"), role: .destructive) {
+                    pendingStopAndLoadRoute = nil
+                    viewModel.stopAndRestore()
+                    loadRouteImmediately(route)
+                }
+            } message: { route in
+                Text(L10n.format("places.routes.switch_confirm.message", route.name))
             }
         }
     }
@@ -467,6 +494,7 @@ struct PlacesSheet: View {
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
+                        .environment(\.layoutDirection, .leftToRight)
                 }
 
                 Spacer(minLength: 4)
@@ -588,13 +616,19 @@ struct PlacesSheet: View {
     private func selectFavorite(_ fav: FavoriteLocation) {
         RelocTheme.hapticLight()
         if viewModel.controlMode == .route && !viewModel.isRouteSessionActive {
-            viewModel.addRouteWaypointWGS(
-                RoutePoint(latitude: fav.latitude, longitude: fav.longitude, altitude: fav.altitude),
-                name: fav.name
-            )
-            if let last = viewModel.routeMapWaypointCoordinates.last {
-                onSelect(last)
+            if viewModel.routeCreationMode == .freehand {
+                onSelect(viewModel.toMapCoordinate(CLLocationCoordinate2D(latitude: fav.latitude, longitude: fav.longitude)))
+            } else {
+                viewModel.addRouteWaypointWGS(
+                    RoutePoint(latitude: fav.latitude, longitude: fav.longitude, altitude: fav.altitude),
+                    name: fav.name
+                )
+                if let last = viewModel.routeMapWaypointCoordinates.last {
+                    onSelect(last)
+                }
             }
+        } else if viewModel.isJoystickSessionActive {
+            onSelect(viewModel.toMapCoordinate(CLLocationCoordinate2D(latitude: fav.latitude, longitude: fav.longitude)))
         } else {
             viewModel.selectWGSLocation(
                 TargetLocation(latitude: fav.latitude, longitude: fav.longitude, altitude: fav.altitude),
@@ -674,6 +708,7 @@ struct PlacesSheet: View {
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(.tertiary)
                             .lineLimit(1)
+                            .environment(\.layoutDirection, .leftToRight)
 
                         if let note = fav.note, !note.isEmpty {
                             HStack(spacing: 4) {
@@ -763,6 +798,18 @@ struct PlacesSheet: View {
 
     @ViewBuilder
     private var routesTabContent: some View {
+        if viewModel.snapshot.isRunning {
+            Section {
+                HStack(spacing: 8) {
+                    Image(systemName: "info.circle.fill")
+                        .foregroundStyle(RelocTheme.amber)
+                    Text(L10n.tr("places.routes.running_hint"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 2)
+            }
+        }
         if !viewModel.isRouteSessionActive || (viewModel.plannedRoutePoints.count >= 2 && !viewModel.isPlanningRoute) {
             Section {
                 if viewModel.plannedRoutePoints.count >= 2 && !viewModel.isPlanningRoute {
@@ -786,7 +833,7 @@ struct PlacesSheet: View {
                                     .lineLimit(1)
                             }
                             Spacer()
-                            Image(systemName: "chevron.right")
+                            Image(systemName: "chevron.forward")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.tertiary)
                         }
@@ -923,10 +970,18 @@ struct PlacesSheet: View {
     }
 
     private func loadRoute(_ route: SavedRoute) {
-        guard !viewModel.snapshot.isRunning else { return }
+        if viewModel.snapshot.isRunning {
+            RelocTheme.hapticMedium()
+            pendingStopAndLoadRoute = route
+            return
+        }
+        loadRouteImmediately(route)
+    }
+
+    private func loadRouteImmediately(_ route: SavedRoute) {
         RelocTheme.hapticLight()
         viewModel.loadSavedRoute(route)
-        if let first = viewModel.routeMapWaypointCoordinates.first {
+        if let first = viewModel.routeMapWaypointCoordinates.first ?? viewModel.routeMapPolylineCoordinates.first {
             onSelect(first)
         }
         dismiss()
@@ -1020,15 +1075,12 @@ struct PlacesSheet: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .disabled(viewModel.snapshot.isRunning)
 
             Menu {
-                if !viewModel.snapshot.isRunning {
-                    Button {
-                        loadRoute(route)
-                    } label: {
-                        Label(L10n.tr("places.action.load_route"), systemImage: "play.circle")
-                    }
+                Button {
+                    loadRoute(route)
+                } label: {
+                    Label(L10n.tr("places.action.load_route"), systemImage: "play.circle")
                 }
                 Button {
                     dismiss()
@@ -1098,10 +1150,21 @@ struct PlacesSheet: View {
         .foregroundStyle(tint)
     }
 
+    @MainActor
+    private static var cachedRelativeFormatter: (localeID: String, formatter: RelativeDateTimeFormatter)?
+
     private func relativeTimeString(for date: Date) -> String {
-        let formatter = RelativeDateTimeFormatter()
-        formatter.unitsStyle = .abbreviated
-        formatter.locale = L10n.currentLanguage == .system ? Locale.current : L10n.currentLanguage.locale
+        let locale = L10n.currentLanguage == .system ? Locale.current : L10n.currentLanguage.locale
+        let formatter: RelativeDateTimeFormatter
+        if let cached = Self.cachedRelativeFormatter, cached.localeID == locale.identifier {
+            formatter = cached.formatter
+        } else {
+            let created = RelativeDateTimeFormatter()
+            created.unitsStyle = .abbreviated
+            created.locale = locale
+            Self.cachedRelativeFormatter = (locale.identifier, created)
+            formatter = created
+        }
         return formatter.localizedString(for: date, relativeTo: Date())
     }
 
@@ -1145,13 +1208,19 @@ struct PlacesSheet: View {
     private func selectRecent(_ item: RecentLocation) {
         RelocTheme.hapticLight()
         if viewModel.controlMode == .route && !viewModel.isRouteSessionActive {
-            viewModel.addRouteWaypointWGS(
-                RoutePoint(latitude: item.latitude, longitude: item.longitude, altitude: item.altitude),
-                name: item.name
-            )
-            if let last = viewModel.routeMapWaypointCoordinates.last {
-                onSelect(last)
+            if viewModel.routeCreationMode == .freehand {
+                onSelect(viewModel.toMapCoordinate(CLLocationCoordinate2D(latitude: item.latitude, longitude: item.longitude)))
+            } else {
+                viewModel.addRouteWaypointWGS(
+                    RoutePoint(latitude: item.latitude, longitude: item.longitude, altitude: item.altitude),
+                    name: item.name
+                )
+                if let last = viewModel.routeMapWaypointCoordinates.last {
+                    onSelect(last)
+                }
             }
+        } else if viewModel.isJoystickSessionActive {
+            onSelect(viewModel.toMapCoordinate(CLLocationCoordinate2D(latitude: item.latitude, longitude: item.longitude)))
         } else {
             viewModel.selectWGSLocation(
                 TargetLocation(latitude: item.latitude, longitude: item.longitude, altitude: item.altitude),
@@ -1194,6 +1263,7 @@ struct PlacesSheet: View {
                             Text(String(format: "%.5f, %.5f", item.latitude, item.longitude))
                                 .font(.caption2.monospacedDigit())
                                 .foregroundStyle(.tertiary)
+                                .environment(\.layoutDirection, .leftToRight)
                             Text("·")
                                 .font(.caption2)
                                 .foregroundStyle(.tertiary)
@@ -1231,7 +1301,10 @@ struct PlacesSheet: View {
             Button {
                 viewModel.toggleFavorite(forRecent: item)
             } label: {
-                Label(L10n.tr("places.action.add_favorite"), systemImage: saved ? "heart.slash" : "heart")
+                Label(
+                    saved ? L10n.tr("common.delete") : L10n.tr("places.action.add_favorite"),
+                    systemImage: saved ? "heart.slash" : "heart"
+                )
             }
             Button {
                 copyCoordinates(id: item.id, name: item.name, lat: item.latitude, lon: item.longitude, alt: item.altitude)

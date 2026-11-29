@@ -89,22 +89,64 @@ public enum NMEAGenerator {
         return (clock, ddmmyy)
     }
 
+    /// Compact 30°×30° EGM96 geoid undulation grid (meters: geoid height above WGS-84 ellipsoid).
+    /// Rows: lat = +90, +60, +30, 0, -30, -60, -90; Cols: lon = -180, -150, ..., +150, +180.
+    private static let egm96CoarseGrid: [[Double]] = [
+        [ 13.6,  13.6,  13.6,  13.6,  13.6,  13.6,  13.6,  13.6,  13.6,  13.6,  13.6,  13.6,  13.6], // +90
+        [  6.0,  15.0, -27.0, -46.0, -10.0,  61.0,  48.0,  17.0, -13.0, -35.0, -26.0,  15.0,   6.0], // +60
+        [-10.0, -22.0, -36.0, -26.0, -44.0,  33.0,  36.0,  15.0, -21.0, -37.0,  10.0,  32.0, -10.0], // +30
+        [ 22.0,  -6.0, -12.0,  12.0,  -8.0,  10.0,  17.0, -13.0, -45.0, -76.0,  55.0,  75.0,  22.0], //   0
+        [ 34.0, -12.0, -10.0,   2.0,  18.0,  -4.0,  22.0,  30.0,  23.0, -28.0, -29.0,  27.0,  34.0], // -30
+        [-51.0, -56.0, -37.0, -10.0,  19.0,  17.0,  21.0,  26.0,  36.0,   4.0, -23.0, -33.0, -51.0], // -60
+        [-29.5, -29.5, -29.5, -29.5, -29.5, -29.5, -29.5, -29.5, -29.5, -29.5, -29.5, -29.5, -29.5], // -90
+    ]
+
+    /// Estimates the WGS-84 / EGM96 geoid separation (meters) smoothly via bilinear interpolation.
+    public static func estimatedGeoidSeparation(latitude: Double, longitude: Double) -> Double {
+        guard latitude.isFinite, longitude.isFinite else { return 0.0 }
+        let clampedLat = min(90.0, max(-90.0, latitude))
+        var wrappedLon = ((longitude + 180.0).truncatingRemainder(dividingBy: 360.0) + 360.0)
+            .truncatingRemainder(dividingBy: 360.0) - 180.0
+        if wrappedLon < -180.0 { wrappedLon = -180.0 }
+
+        let rowPos = (90.0 - clampedLat) / 30.0
+        let colPos = (wrappedLon + 180.0) / 30.0
+        let r0 = min(5, max(0, Int(floor(rowPos))))
+        let c0 = min(11, max(0, Int(floor(colPos))))
+        let r1 = r0 + 1
+        let c1 = c0 + 1
+        let ty = rowPos - Double(r0)
+        let tx = colPos - Double(c0)
+
+        let top = egm96CoarseGrid[r0][c0] * (1.0 - tx) + egm96CoarseGrid[r0][c1] * tx
+        let bot = egm96CoarseGrid[r1][c0] * (1.0 - tx) + egm96CoarseGrid[r1][c1] * tx
+        return top * (1.0 - ty) + bot * ty
+    }
+
     /// Generates NMEA sentences keyed by iAP2 location sentence ID: 1 = GPGGA, 2 = GPRMC.
     public static func locationSentences(
         for location: TargetLocation,
         at date: Date = Date(),
         hdop: Double = 0.5,
-        fixQuality: Int = 2
+        fixQuality: Int = 2,
+        satellites: Int = 12,
+        geoidSeparation: Double = 0.0
     ) throws -> [UInt16: String] {
         let (lat, north) = try formatCoordinate(location.latitude, isLatitude: true)
         let (lon, east) = try formatCoordinate(location.longitude, isLatitude: false)
         let (clock, ddmmyy) = utcTimestampStrings(for: date)
 
         let safeQuality = max(0, min(8, fixQuality))
+        let safeSatellites = max(0, min(12, satellites))
+        let satStr = String(format: "%02d", safeSatellites)
         let safeHDOP = hdop.isFinite ? max(0.1, hdop) : 0.5
         let hdopStr = String(format: "%.1f", safeHDOP)
-        let safeAltitude = location.altitude.isFinite ? min(50_000.0, max(-500.0, location.altitude)) : 10.0
+        let rawAltitude = location.altitude.isFinite ? min(50_000.0, max(-500.0, location.altitude)) : 10.0
+        let safeAltitude = abs(rawAltitude) < 0.05 ? 0.0 : rawAltitude
         let altitudeStr = String(format: "%.1f", safeAltitude)
+        let rawGeoid = geoidSeparation.isFinite ? min(150.0, max(-150.0, geoidSeparation)) : 0.0
+        let cleanGeoid = abs(rawGeoid) < 0.05 ? 0.0 : rawGeoid
+        let geoidStr = String(format: "%.1f", cleanGeoid)
         let speedStr = String(format: "%.1f", max(0.0, location.speedKnots.isFinite ? location.speedKnots : 0.0))
         var courseNorm = location.courseDegrees.isFinite
             ? ((location.courseDegrees.truncatingRemainder(dividingBy: 360.0)) + 360.0)
@@ -114,13 +156,14 @@ public enum NMEAGenerator {
             courseNorm = 0.0
         }
         let courseStr = String(format: "%.1f", courseNorm)
-        let rmcMode = safeQuality == 2 ? "D" : "A"
+        let rmcStatus = safeQuality == 0 ? "V" : "A"
+        let rmcMode = safeQuality == 0 ? "N" : (safeQuality == 2 ? "D" : "A")
 
         let gga = sentence(
-            body: "GPGGA,\(clock),\(lat),\(north),\(lon),\(east),\(safeQuality),12,\(hdopStr),\(altitudeStr),M,0.0,M,,"
+            body: "GPGGA,\(clock),\(lat),\(north),\(lon),\(east),\(safeQuality),\(satStr),\(hdopStr),\(altitudeStr),M,\(geoidStr),M,,"
         )
         let rmc = sentence(
-            body: "GPRMC,\(clock),A,\(lat),\(north),\(lon),\(east),\(speedStr),\(courseStr),\(ddmmyy),,,\(rmcMode)"
+            body: "GPRMC,\(clock),\(rmcStatus),\(lat),\(north),\(lon),\(east),\(speedStr),\(courseStr),\(ddmmyy),,,\(rmcMode)"
         )
         return [1: gga, 2: rmc]
     }
@@ -195,6 +238,137 @@ public enum NMEAGenerator {
         body.append(RLIAP2Parameter.encode(22, data: locationComponent))
 
         return RLIAP2Message(identifier: 0x1D01, body: body)
+    }
+}
+
+/// Maintains realistic slowly-varying NMEA-0183 telemetry (satellite count, HDOP,
+/// location-dependent EGM96 geoid separation, and subtle stationary RMC speed/course noise)
+/// so live external-GPS streams avoid static synthetic fingerprints while preserving
+/// fast initial lock acquisition and exact trajectory/joystick kinematics.
+public struct NMEATelemetrySynthesizer: Sendable {
+    public struct Frame: Equatable, Sendable {
+        public var location: TargetLocation
+        public let hdop: Double
+        public let satellites: Int
+        public let geoidSeparation: Double
+    }
+
+    private var satellites: Int
+    private var hdop: Double
+    private var geoidJitterMeters: Double
+    private var trackedCourseDegrees: Double
+    private var ticksUntilSatelliteStep: Int
+    private var ticksUntilHdopStep: Int
+    private var ticksUntilGeoidStep: Int
+
+    public init() {
+        self.satellites = Int.random(in: 10...12)
+        self.hdop = 0.5
+        self.geoidJitterMeters = 0.0
+        self.trackedCourseDegrees = Double.random(in: 1.0...359.0)
+        self.ticksUntilSatelliteStep = Int.random(in: 10...22)
+        self.ticksUntilHdopStep = Int.random(in: 5...12)
+        self.ticksUntilGeoidStep = Int.random(in: 12...26)
+    }
+
+    private static func normalizeCourse(_ deg: Double) -> Double {
+        guard deg.isFinite else { return 0.0 }
+        let wrapped = ((deg.truncatingRemainder(dividingBy: 360.0)) + 360.0).truncatingRemainder(dividingBy: 360.0)
+        return wrapped >= 359.95 ? 0.0 : wrapped
+    }
+
+    public mutating func synthesize(
+        for rawLocation: TargetLocation,
+        confirmed: Bool,
+        microJitterEnabled: Bool
+    ) -> Frame {
+        var loc = rawLocation
+
+        // 1. Geoid separation: physically anchored to EGM96(lat, lon) with imperceptible ±0.1 m slow drift.
+        let baseGeoid = NMEAGenerator.estimatedGeoidSeparation(
+            latitude: loc.latitude,
+            longitude: loc.longitude
+        )
+        if confirmed {
+            ticksUntilGeoidStep -= 1
+            if ticksUntilGeoidStep <= 0 {
+                let step = Bool.random() ? 0.1 : -0.1
+                let next = min(0.1, max(-0.1, geoidJitterMeters + step))
+                geoidJitterMeters = (next * 10.0).rounded() / 10.0
+                ticksUntilGeoidStep = Int.random(in: 12...26)
+            }
+        }
+        let geoidSeparation = baseGeoid + (confirmed ? geoidJitterMeters : 0.0)
+
+        // 2. Satellites & HDOP: keep high-confidence values during acquisition, then smooth random walk.
+        let effectiveSatellites: Int
+        let effectiveHdop: Double
+        if confirmed {
+            ticksUntilSatelliteStep -= 1
+            if ticksUntilSatelliteStep <= 0 {
+                let delta: Int
+                if satellites <= 8 {
+                    delta = 1
+                } else if satellites >= 12 {
+                    delta = -1
+                } else {
+                    delta = Bool.random() ? 1 : -1
+                }
+                satellites = min(12, max(8, satellites + delta))
+                ticksUntilSatelliteStep = Int.random(in: 12...28)
+            }
+
+            ticksUntilHdopStep -= 1
+            if ticksUntilHdopStep <= 0 {
+                // Mildly correlate HDOP with locked satellite count while keeping accuracy crisp (0.5–0.9).
+                let targetHdop = satellites >= 11 ? 0.6 : (satellites >= 10 ? 0.7 : 0.8)
+                let biasUp = hdop < targetHdop
+                let delta: Double
+                if hdop <= 0.5 {
+                    delta = 0.1
+                } else if hdop >= 0.9 {
+                    delta = -0.1
+                } else if Double.random(in: 0..<1) < 0.65 {
+                    delta = biasUp ? 0.1 : -0.1
+                } else {
+                    delta = biasUp ? -0.1 : 0.1
+                }
+                hdop = ((min(0.9, max(0.5, hdop + delta))) * 10.0).rounded() / 10.0
+                ticksUntilHdopStep = Int.random(in: 6...14)
+            }
+
+            effectiveSatellites = satellites
+            effectiveHdop = hdop
+        } else {
+            effectiveSatellites = max(10, satellites)
+            effectiveHdop = 0.5
+        }
+
+        // 3. Speed & course: preserve real motion kinematics; add realistic stationary receiver noise when idle.
+        if loc.speedKnots > 0.01 {
+            trackedCourseDegrees = Self.normalizeCourse(loc.courseDegrees)
+        } else if confirmed {
+            let speedChoices: [Double] = microJitterEnabled
+                ? [0.0, 0.1, 0.1, 0.2]
+                : [0.0, 0.0, 0.1, 0.1, 0.2]
+            let residualSpeed = speedChoices.randomElement() ?? 0.1
+            if residualSpeed > 0.0 {
+                trackedCourseDegrees = Self.normalizeCourse(
+                    trackedCourseDegrees + Double.random(in: -3.5...3.5)
+                )
+            }
+            loc.speedKnots = residualSpeed
+            loc.courseDegrees = trackedCourseDegrees
+        } else if loc.courseDegrees == 0.0 {
+            loc.courseDegrees = trackedCourseDegrees
+        }
+
+        return Frame(
+            location: loc,
+            hdop: effectiveHdop,
+            satellites: effectiveSatellites,
+            geoidSeparation: geoidSeparation
+        )
     }
 }
 

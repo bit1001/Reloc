@@ -252,6 +252,7 @@ public struct StartFavoriteLocationIntent: AppIntent {
             }
             if showRefreshGuide {
                 vm.launchOneTapLocationRefresh(skipAutoSettingsJump: false)
+                try? await Task.sleep(nanoseconds: 550_000_000)
             } else {
                 vm.openLocationServicesSettings()
             }
@@ -327,6 +328,7 @@ public struct StartSavedRouteIntent: AppIntent {
             }
             if showRefreshGuide {
                 vm.launchOneTapLocationRefresh(skipAutoSettingsJump: false)
+                try? await Task.sleep(nanoseconds: 550_000_000)
             } else {
                 vm.openLocationServicesSettings()
             }
@@ -430,6 +432,7 @@ public struct StartCoordinateIntent: AppIntent {
             }
             if showRefreshGuide {
                 vm.launchOneTapLocationRefresh(skipAutoSettingsJump: false)
+                try? await Task.sleep(nanoseconds: 550_000_000)
             } else {
                 vm.openLocationServicesSettings()
             }
@@ -467,8 +470,12 @@ public struct StopLocationIntent: AppIntent {
     @MainActor
     public func perform() async throws -> some IntentResult & ReturnsValue<URL> & OpensIntent {
         let vm = RelocViewModel.shared
-        if vm.snapshot.isRunning {
+        let wasRunning = vm.snapshot.isRunning
+        if wasRunning {
             vm.stopAndRestore()
+        }
+        guard wasRunning || vm.isRestoringRealLocation || vm.needsRestoreLocationRefresh else {
+            return .result(value: systemLocationServicesPrefsURL)
         }
 
         if showRefreshGuide || autoJumpToLocationServices {
@@ -488,6 +495,7 @@ public struct StopLocationIntent: AppIntent {
             }
             if showRefreshGuide {
                 vm.launchOneTapRestoreRefresh(skipAutoSettingsJump: false)
+                try? await Task.sleep(nanoseconds: 550_000_000)
             } else {
                 vm.openLocationServicesSettings()
             }
@@ -540,7 +548,6 @@ public struct RelocAppShortcuts: AppShortcutsProvider {
                 "关闭 \(.applicationName) 虚拟定位",
                 "停止 \(.applicationName) 定位",
                 "關閉 \(.applicationName) 虛擬定位",
-                "停止 \(.applicationName) 定位",
                 "\(.applicationName) の位置を停止",
                 "\(.applicationName) を停止",
                 "\(.applicationName) 위치 중지",

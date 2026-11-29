@@ -8,10 +8,15 @@ import UIKit
 /// to the virtual external accessory GPS.
 @MainActor
 public final class BackgroundKeepAlive: NSObject, CLLocationManagerDelegate {
+    private final class TaskIDBox: @unchecked Sendable {
+        var id: UIBackgroundTaskIdentifier = .invalid
+    }
+
     private let locationManager = CLLocationManager()
     private var backgroundActivitySession: AnyObject?
     private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
-    private var watchdogTimer: DispatchSourceTimer?
+    private nonisolated(unsafe) var backgroundTaskBox: TaskIDBox?
+    private nonisolated(unsafe) var watchdogTimer: DispatchSourceTimer?
     private var isActive = false
     private var locationSubscriptionActive = false
     private var isLocationUpdating = false
@@ -21,6 +26,7 @@ public final class BackgroundKeepAlive: NSObject, CLLocationManagerDelegate {
     private var lastAuthStatus: CLAuthorizationStatus?
     private var lastRefreshToggleAt: TimeInterval = 0
     private var lastLocationCallbackAt: TimeInterval = 0
+    private var subscriptionActivatedAt: TimeInterval = 0
     public private(set) var showsBackgroundIndicator: Bool = true
 
     public var onDiagnostic: ((String, [String: Any]) -> Void)?
@@ -45,6 +51,18 @@ public final class BackgroundKeepAlive: NSObject, CLLocationManagerDelegate {
         locationManager.pausesLocationUpdatesAutomatically = false
     }
 
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+        watchdogTimer?.cancel()
+        if let box = backgroundTaskBox, box.id != .invalid {
+            let oldID = box.id
+            box.id = .invalid
+            DispatchQueue.main.async {
+                UIApplication.shared.endBackgroundTask(oldID)
+            }
+        }
+    }
+
     private static var monotonicNow: TimeInterval {
         ProcessInfo.processInfo.systemUptime
     }
@@ -57,6 +75,7 @@ public final class BackgroundKeepAlive: NSObject, CLLocationManagerDelegate {
         keepTransientTaskActive = true
         lastAuthStatus = locationManager.authorizationStatus
         lastLocationCallbackAt = 0
+        subscriptionActivatedAt = 0
         installObserversIfNeeded()
 
         renewBackgroundTask(name: "Reloc.SessionStartup")
@@ -70,6 +89,9 @@ public final class BackgroundKeepAlive: NSObject, CLLocationManagerDelegate {
         guard isActive else { return }
         locationSubscriptionActive = true
         keepTransientTaskActive = false
+        if subscriptionActivatedAt == 0 {
+            subscriptionActivatedAt = Self.monotonicNow
+        }
         let inBackground = UIApplication.shared.applicationState == .background
         // Never tear down an active CoreLocation assertion while in the background;
         // dropping it surrenders our only background execution grant and causes OS suspension.
@@ -99,6 +121,8 @@ public final class BackgroundKeepAlive: NSObject, CLLocationManagerDelegate {
         locationManager.desiredAccuracy = kCLLocationAccuracyBest
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
             guard let self, self.isActive, self.locationSubscriptionActive else { return }
+            let currentStatus = self.locationManager.authorizationStatus
+            guard currentStatus == .authorizedAlways || currentStatus == .authorizedWhenInUse else { return }
             self.locationManager.desiredAccuracy = kCLLocationAccuracyBestForNavigation
             self.locationManager.startUpdatingLocation()
             self.isLocationUpdating = true
@@ -152,6 +176,7 @@ public final class BackgroundKeepAlive: NSObject, CLLocationManagerDelegate {
         isLocationUpdating = false
         keepTransientTaskActive = false
         lastLocationCallbackAt = 0
+        subscriptionActivatedAt = 0
         stopWatchdog()
 
         locationManager.stopUpdatingLocation()
@@ -173,9 +198,18 @@ public final class BackgroundKeepAlive: NSObject, CLLocationManagerDelegate {
         let now = Self.monotonicNow
         guard now - lastRefreshToggleAt >= 1.5 else { return }
         lastRefreshToggleAt = now
-        invalidateBackgroundActivitySession()
+        let inBackground = UIApplication.shared.applicationState == .background
+        // Avoid tearing down an existing CLBackgroundActivitySession while in the background;
+        // if Location Services was previously disabled, locationManagerDidChangeAuthorization
+        // already invalidated it so startBackgroundActivitySessionIfAvailable() will recreate it cleanly.
+        if !inBackground {
+            invalidateBackgroundActivitySession()
+        }
         startBackgroundActivitySessionIfAvailable()
         startBackgroundLocation(forceRestart: false)
+        if isLocationUpdating {
+            locationManager.startUpdatingLocation()
+        }
         emitStatus("keepalive_refreshed")
     }
 
@@ -257,10 +291,13 @@ public final class BackgroundKeepAlive: NSObject, CLLocationManagerDelegate {
         if !isLocationUpdating {
             locationManager.startUpdatingLocation()
             isLocationUpdating = true
+            if subscriptionActivatedAt == 0 {
+                subscriptionActivatedAt = Self.monotonicNow
+            }
         }
     }
 
-    private func emitStatus(_ event: String) {
+    private func emitStatus(_ event: String, appStateOverride: String? = nil) {
         let statusName: String
         switch locationManager.authorizationStatus {
         case .authorizedAlways: statusName = "always"
@@ -270,32 +307,58 @@ public final class BackgroundKeepAlive: NSObject, CLLocationManagerDelegate {
         case .notDetermined: statusName = "not_determined"
         @unknown default: statusName = "unknown"
         }
+        let appState = appStateOverride ?? (UIApplication.shared.applicationState == .background ? "background" : "foreground")
         onDiagnostic?(event, [
             "auth": statusName,
             "accuracy": locationManager.accuracyAuthorization == .fullAccuracy ? "full" : "reduced",
             "mode": "location_only",
             "indicator": showsBackgroundIndicator,
-            "app_state": UIApplication.shared.applicationState == .background ? "background" : "foreground",
+            "app_state": appState,
         ])
     }
 
     // MARK: - Transient Background Task & Low-Wakeup Health Watchdog
 
     private func renewBackgroundTask(name: String) {
-        endBackgroundTask()
-        backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in
+        let previousBox = backgroundTaskBox
+        let newBox = TaskIDBox()
+        let newID = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in
             // UIKit invokes the expiration handler synchronously on the main thread.
             MainActor.assumeIsolated {
-                self?.endBackgroundTask()
+                let expiredID = newBox.id
+                guard expiredID != .invalid else { return }
+                newBox.id = .invalid
+                UIApplication.shared.endBackgroundTask(expiredID)
+                if self?.backgroundTaskID == expiredID {
+                    self?.backgroundTaskID = .invalid
+                    self?.backgroundTaskBox = nil
+                }
+            }
+        }
+        if newID != .invalid {
+            newBox.id = newID
+            backgroundTaskID = newID
+            backgroundTaskBox = newBox
+            if let previousBox, previousBox.id != .invalid {
+                let oldID = previousBox.id
+                previousBox.id = .invalid
+                if oldID != newID {
+                    UIApplication.shared.endBackgroundTask(oldID)
+                }
             }
         }
     }
 
     private func endBackgroundTask() {
-        if backgroundTaskID != .invalid {
+        if let box = backgroundTaskBox, box.id != .invalid {
+            let oldID = box.id
+            box.id = .invalid
+            UIApplication.shared.endBackgroundTask(oldID)
+        } else if backgroundTaskID != .invalid {
             UIApplication.shared.endBackgroundTask(backgroundTaskID)
-            backgroundTaskID = .invalid
         }
+        backgroundTaskBox = nil
+        backgroundTaskID = .invalid
     }
 
     /// Low-wakeup 30s health check with generous 5s timer leeway so iOS coalesces CPU wakeups.
@@ -310,8 +373,11 @@ public final class BackgroundKeepAlive: NSObject, CLLocationManagerDelegate {
                 let status = self.locationManager.authorizationStatus
                 guard status == .authorizedAlways || status == .authorizedWhenInUse else { return }
 
-                let stalled = self.lastLocationCallbackAt > 0
-                    && (Self.monotonicNow - self.lastLocationCallbackAt) >= 25.0
+                let referenceTime = self.lastLocationCallbackAt > 0
+                    ? self.lastLocationCallbackAt
+                    : self.subscriptionActivatedAt
+                let stalled = referenceTime > 0
+                    && (Self.monotonicNow - referenceTime) >= 25.0
                 if !self.isLocationUpdating {
                     self.startBackgroundLocation(forceRestart: false)
                     self.emitStatus("keepalive_location_restarted")
@@ -343,7 +409,7 @@ public final class BackgroundKeepAlive: NSObject, CLLocationManagerDelegate {
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(handleWillEnterForeground),
-            name: UIApplication.didBecomeActiveNotification,
+            name: UIApplication.willEnterForegroundNotification,
             object: nil
         )
     }
@@ -355,7 +421,7 @@ public final class BackgroundKeepAlive: NSObject, CLLocationManagerDelegate {
         } else {
             renewBackgroundTask(name: "Reloc.BackgroundTransition")
         }
-        emitStatus("app_background")
+        emitStatus("app_background", appStateOverride: "background")
     }
 
     @objc private func handleWillEnterForeground() {
@@ -366,7 +432,7 @@ public final class BackgroundKeepAlive: NSObject, CLLocationManagerDelegate {
                 endBackgroundTask()
             }
         }
-        emitStatus("app_foreground")
+        emitStatus("app_foreground", appStateOverride: "foreground")
         onForegroundResume?()
     }
 

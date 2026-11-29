@@ -31,6 +31,7 @@ public final class LiveCoreLocationMonitor: NSObject, ObservableObject, CLLocati
     private let manager = CLLocationManager()
     private var externalFeedActive = false
     private var ownManagerRunning = false
+    private var pendingOneShot = false
 
     public var isReducedAccuracy: Bool {
         (authorizationStatus == .authorizedAlways || authorizationStatus == .authorizedWhenInUse)
@@ -54,6 +55,7 @@ public final class LiveCoreLocationMonitor: NSObject, ObservableObject, CLLocati
         guard externalFeedActive != active else { return }
         externalFeedActive = active
         if active {
+            pendingOneShot = false
             if ownManagerRunning {
                 manager.stopUpdatingLocation()
                 ownManagerRunning = false
@@ -121,6 +123,7 @@ public final class LiveCoreLocationMonitor: NSObject, ObservableObject, CLLocati
     }
 
     public func pulseForAccessoryLock(requestSingleFix: Bool = false) {
+        _ = requestSingleFix
         authorizationStatus = manager.authorizationStatus
         accuracyAuthorization = manager.accuracyAuthorization
         guard !externalFeedActive else { return }
@@ -131,22 +134,26 @@ public final class LiveCoreLocationMonitor: NSObject, ObservableObject, CLLocati
             self.manager.desiredAccuracy = kCLLocationAccuracyBestForNavigation
             self.manager.startUpdatingLocation()
             self.ownManagerRunning = true
-            if requestSingleFix {
-                self.manager.requestLocation()
-            }
         }
     }
 
     public func requestOneShot() {
         authorizationStatus = manager.authorizationStatus
         accuracyAuthorization = manager.accuracyAuthorization
-        if manager.authorizationStatus == .notDetermined {
+        guard !externalFeedActive else { return }
+        let status = manager.authorizationStatus
+        if status == .notDetermined {
+            pendingOneShot = true
             manager.requestWhenInUseAuthorization()
+            return
         }
+        guard status == .authorizedAlways || status == .authorizedWhenInUse else { return }
+        pendingOneShot = false
         manager.requestLocation()
     }
 
     public func stop() {
+        pendingOneShot = false
         if ownManagerRunning {
             manager.stopUpdatingLocation()
             ownManagerRunning = false
@@ -176,10 +183,16 @@ public final class LiveCoreLocationMonitor: NSObject, ObservableObject, CLLocati
         Task { @MainActor in
             self.authorizationStatus = status
             self.accuracyAuthorization = accuracy
-            if self.isMonitoring, !self.externalFeedActive,
-               status == .authorizedAlways || status == .authorizedWhenInUse {
-                self.manager.startUpdatingLocation()
-                self.ownManagerRunning = true
+            if status == .authorizedAlways || status == .authorizedWhenInUse {
+                if self.isMonitoring, !self.externalFeedActive {
+                    self.manager.startUpdatingLocation()
+                    self.ownManagerRunning = true
+                } else if self.pendingOneShot, !self.externalFeedActive {
+                    self.pendingOneShot = false
+                    self.manager.requestLocation()
+                }
+            } else if status == .denied || status == .restricted {
+                self.pendingOneShot = false
             }
         }
     }

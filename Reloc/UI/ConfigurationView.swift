@@ -1,12 +1,10 @@
 import SwiftUI
 import UIKit
-import UniformTypeIdentifiers
 
 struct ConfigurationView: View {
     @ObservedObject var viewModel: RelocViewModel
     @Environment(\.openURL) private var openURL
     @State private var copiedPrefsURL = false
-    @State private var showDataImporter = false
     @State private var showProxyRulesSheet = false
     @State private var sharedFileItem: SharedFileItem?
 
@@ -109,7 +107,7 @@ struct ConfigurationView: View {
                                 SettingsIconBadge(systemName: "shield.lefthalf.filled", color: RelocTheme.emerald)
                             }
                             Spacer()
-                            Image(systemName: "chevron.right")
+                            Image(systemName: "chevron.forward")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.tertiary)
                         }
@@ -212,7 +210,7 @@ struct ConfigurationView: View {
                                 SettingsIconBadge(systemName: "square.stack.3d.up.fill", color: .indigo)
                             }
                             Spacer()
-                            Image(systemName: "arrow.up.right")
+                            Image(systemName: "arrow.up.forward")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.tertiary)
                         }
@@ -234,6 +232,7 @@ struct ConfigurationView: View {
                                     Text("prefs:root=Privacy&path=LOCATION")
                                         .font(.caption.monospaced())
                                         .foregroundStyle(.secondary)
+                                        .environment(\.layoutDirection, .leftToRight)
                                 }
                             } icon: {
                                 SettingsIconBadge(systemName: "link", color: .gray)
@@ -331,7 +330,7 @@ struct ConfigurationView: View {
                                 SettingsIconBadge(systemName: "square.and.arrow.up", color: RelocTheme.accent)
                             }
                             Spacer()
-                            Image(systemName: "chevron.right")
+                            Image(systemName: "chevron.forward")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.tertiary)
                         }
@@ -340,7 +339,11 @@ struct ConfigurationView: View {
 
                     Button {
                         RelocTheme.hapticLight()
-                        showDataImporter = true
+                        RelocDocumentPicker.present(kind: .backupOrGPX) { url in
+                            if viewModel.importDataFile(from: url) {
+                                RelocTheme.hapticSuccess()
+                            }
+                        }
                     } label: {
                         HStack {
                             Label {
@@ -355,7 +358,7 @@ struct ConfigurationView: View {
                                 SettingsIconBadge(systemName: "square.and.arrow.down", color: RelocTheme.emerald)
                             }
                             Spacer()
-                            Image(systemName: "chevron.right")
+                            Image(systemName: "chevron.forward")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.tertiary)
                         }
@@ -374,21 +377,6 @@ struct ConfigurationView: View {
             }
             .sheet(isPresented: $showProxyRulesSheet) {
                 AntiSnapbackRulesSheet()
-            }
-            .fileImporter(
-                isPresented: $showDataImporter,
-                allowedContentTypes: [.json, .relocGPX, .xml],
-                allowsMultipleSelection: false
-            ) { result in
-                switch result {
-                case .success(let urls):
-                    guard let url = urls.first else { return }
-                    if viewModel.importDataFile(from: url) {
-                        RelocTheme.hapticSuccess()
-                    }
-                case .failure(let error):
-                    viewModel.alertMessage = error.localizedDescription
-                }
             }
         }
     }

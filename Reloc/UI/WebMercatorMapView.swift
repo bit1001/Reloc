@@ -8,12 +8,15 @@ import UIKit
 /// logos and GCJ-02 shifts never appear.
 struct WebMercatorMapView: UIViewRepresentable {
     let activeCoordinate: CLLocationCoordinate2D
+    var activeHeadingDegrees: Double? = nil
     let isSessionRunning: Bool
     let pendingCoordinate: CLLocationCoordinate2D?
     var routePolyline: [CLLocationCoordinate2D] = []
     var routeWaypoints: [CLLocationCoordinate2D] = []
     var showActivePin: Bool = true
     var isFreehandDrawing: Bool = false
+    var freehandHeadCoordinate: CLLocationCoordinate2D? = nil
+    var freehandTailCoordinate: CLLocationCoordinate2D? = nil
     var canDragRouteWaypoints: Bool = false
     let mapSource: MapSource
     @Binding var cameraTarget: CLLocationCoordinate2D?
@@ -24,15 +27,23 @@ struct WebMercatorMapView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> WebMercatorCanvasView {
         let view = WebMercatorCanvasView(frame: .zero)
+        view.semanticContentAttribute = .forceLeftToRight
         view.onTapCoordinate = onTapCoordinate
         view.onRegionChange = onRegionChange
         view.onFinishFreehandStroke = onFinishFreehandStroke
         view.onMoveRouteWaypoint = onMoveRouteWaypoint
         view.isFreehandDrawing = isFreehandDrawing
+        view.updateFreehandEndpoints(head: freehandHeadCoordinate, tail: freehandTailCoordinate)
         view.canDragRouteWaypoints = canDragRouteWaypoints
         view.mapSource = mapSource
         view.setCenter(activeCoordinate, zoom: 15.0, animated: false)
-        view.updatePins(active: activeCoordinate, isRunning: isSessionRunning, pending: pendingCoordinate, showActive: showActivePin)
+        view.updatePins(
+            active: activeCoordinate,
+            headingDegrees: activeHeadingDegrees,
+            isRunning: isSessionRunning,
+            pending: pendingCoordinate,
+            showActive: showActivePin
+        )
         view.updateRoute(polyline: routePolyline, waypoints: routeWaypoints, isRunning: isSessionRunning)
         return view
     }
@@ -45,13 +56,21 @@ struct WebMercatorMapView: UIViewRepresentable {
         if uiView.isFreehandDrawing != isFreehandDrawing {
             uiView.isFreehandDrawing = isFreehandDrawing
         }
+        uiView.updateFreehandEndpoints(head: freehandHeadCoordinate, tail: freehandTailCoordinate)
         if uiView.canDragRouteWaypoints != canDragRouteWaypoints {
             uiView.canDragRouteWaypoints = canDragRouteWaypoints
         }
         if uiView.mapSource != mapSource {
             uiView.mapSource = mapSource
         }
-        uiView.updatePins(active: activeCoordinate, isRunning: isSessionRunning, pending: pendingCoordinate, showActive: showActivePin)
+        uiView.updatePins(
+            active: activeCoordinate,
+            headingDegrees: activeHeadingDegrees,
+            isRunning: isSessionRunning,
+            pending: pendingCoordinate,
+            showActive: showActivePin,
+            deferLayout: true
+        )
         uiView.updateRoute(polyline: routePolyline, waypoints: routeWaypoints, isRunning: isSessionRunning)
 
         if let target = cameraTarget {
@@ -61,6 +80,10 @@ struct WebMercatorMapView: UIViewRepresentable {
                 cameraTarget = nil
             }
         }
+    }
+
+    static func dismantleUIView(_ uiView: WebMercatorCanvasView, coordinator: ()) {
+        uiView.cleanup()
     }
 }
 
@@ -102,6 +125,18 @@ final class WebMercatorCanvasView: UIView, UIGestureRecognizerDelegate {
         }
     }
 
+    private struct DisplayTileKey: Hashable {
+        let source: MapSource
+        let z: Int
+        let rawX: Int
+        let y: Int
+
+        func dataKey(worldTiles n: Int) -> TileKey {
+            let wrappedX = ((rawX % n) + n) % n
+            return TileKey(source: source, z: z, x: wrappedX, y: y)
+        }
+    }
+
     var onTapCoordinate: ((CLLocationCoordinate2D) -> Void)?
     var onRegionChange: ((MKCoordinateRegion) -> Void)?
     var onFinishFreehandStroke: (([CLLocationCoordinate2D]) -> Void)?
@@ -121,6 +156,7 @@ final class WebMercatorCanvasView: UIView, UIGestureRecognizerDelegate {
         }
     }
     private var draggingWaypointIndex: Int?
+    private var draggingWaypointOriginalNorm: CGPoint?
     private var hasReportedInitialRegion = false
     var mapSource: MapSource = .globalStreet {
         didSet {
@@ -151,6 +187,7 @@ final class WebMercatorCanvasView: UIView, UIGestureRecognizerDelegate {
     private var lastWaypointsSignature = ""
 
     private var panGesture: UIPanGestureRecognizer?
+    private var pinchGesture: UIPinchGestureRecognizer?
     private var doubleTapGesture: UITapGestureRecognizer?
     private var singleTapGesture: UITapGestureRecognizer?
 
@@ -158,7 +195,7 @@ final class WebMercatorCanvasView: UIView, UIGestureRecognizerDelegate {
     private var pendingCoord: CLLocationCoordinate2D?
     private var showActivePin = true
 
-    private var tileViews: [TileKey: UIImageView] = [:]
+    private var tileViews: [DisplayTileKey: UIImageView] = [:]
     private var inFlightTasks: [TileKey: URLSessionDataTask] = [:]
     private var failedTiles: [TileKey: CFAbsoluteTime] = [:]
 
@@ -166,6 +203,8 @@ final class WebMercatorCanvasView: UIView, UIGestureRecognizerDelegate {
     private var panStartCenterNorm = CGPoint.zero
     private var pinchStartZoom: Double = 15.0
     private var pinchAnchorNorm = CGPoint.zero
+    private var isPinchActive = false
+    private var panNeedsRebaseAfterPinch = false
     private var displayLink: CADisplayLink?
     private var velocityPixelsPerSec = CGPoint.zero
     private var animationStartTime: CFTimeInterval = 0
@@ -179,6 +218,7 @@ final class WebMercatorCanvasView: UIView, UIGestureRecognizerDelegate {
     private static let memoryCache: NSCache<NSString, UIImage> = {
         let cache = NSCache<NSString, UIImage>()
         cache.countLimit = 260
+        cache.totalCostLimit = 64 * 1024 * 1024
         return cache
     }()
 
@@ -208,10 +248,22 @@ final class WebMercatorCanvasView: UIView, UIGestureRecognizerDelegate {
     }
 
     deinit {
+        cleanup()
+    }
+
+    override func willMove(toWindow newWindow: UIWindow?) {
+        super.willMove(toWindow: newWindow)
+        if newWindow == nil {
+            stopDisplayLink()
+        }
+    }
+
+    func cleanup() {
         stopDisplayLink()
         for task in inFlightTasks.values {
             task.cancel()
         }
+        inFlightTasks.removeAll()
     }
 
     private func setup() {
@@ -249,6 +301,10 @@ final class WebMercatorCanvasView: UIView, UIGestureRecognizerDelegate {
             guard let self else { return kCLLocationCoordinate2DInvalid }
             return WebMercatorProjection.toCoordinate(self.normalized(forScreenPoint: pt))
         }
+        freehandOverlay.convertCoordinateToPoint = { [weak self] coord in
+            guard let self else { return CGPoint(x: CGFloat.nan, y: CGFloat.nan) }
+            return self.screenPoint(for: WebMercatorProjection.toNormalized(coord))
+        }
         freehandOverlay.onFinishStroke = { [weak self] coords in
             self?.onFinishFreehandStroke?(coords)
         }
@@ -268,6 +324,7 @@ final class WebMercatorCanvasView: UIView, UIGestureRecognizerDelegate {
         let pinch = UIPinchGestureRecognizer(target: self, action: #selector(handlePinch(_:)))
         pinch.delegate = self
         addGestureRecognizer(pinch)
+        self.pinchGesture = pinch
 
         let doubleTap = UITapGestureRecognizer(target: self, action: #selector(handleDoubleTap(_:)))
         doubleTap.numberOfTapsRequired = 2
@@ -354,26 +411,56 @@ final class WebMercatorCanvasView: UIView, UIGestureRecognizerDelegate {
         startDisplayLink()
     }
 
-    func updatePins(active: CLLocationCoordinate2D, isRunning: Bool, pending: CLLocationCoordinate2D?, showActive: Bool = true) {
+    func updateFreehandEndpoints(head: CLLocationCoordinate2D?, tail: CLLocationCoordinate2D?) {
+        freehandOverlay.setContinuationEndpoints(head: head, tail: tail)
+    }
+
+    func updatePins(
+        active: CLLocationCoordinate2D,
+        headingDegrees: Double? = nil,
+        isRunning: Bool,
+        pending: CLLocationCoordinate2D?,
+        showActive: Bool = true,
+        deferLayout: Bool = false
+    ) {
         activeCoord = active
         pendingCoord = pending
         showActivePin = showActive
         activePin.setRunning(isRunning)
+        activePin.setHeading(headingDegrees)
         activePin.isHidden = !showActive
         pendingPin.isHidden = (pending == nil)
-        layoutPins()
+        if !deferLayout {
+            layoutPins()
+        }
+    }
+
+    private static func polylineSignature(for polyline: [CLLocationCoordinate2D]) -> String {
+        guard !polyline.isEmpty else { return "" }
+        var hash: UInt64 = 14695981039346656037
+        let strideStep = max(1, polyline.count / 32)
+        var idx = 0
+        while idx < polyline.count {
+            let c = polyline[idx]
+            let latBits = Int64((c.latitude * 1e5).rounded())
+            let lonBits = Int64((c.longitude * 1e5).rounded())
+            hash = (hash ^ UInt64(bitPattern: latBits)) &* 1099511628211
+            hash = (hash ^ UInt64(bitPattern: lonBits)) &* 1099511628211
+            idx += strideStep
+        }
+        if let last = polyline.last {
+            let latBits = Int64((last.latitude * 1e5).rounded())
+            let lonBits = Int64((last.longitude * 1e5).rounded())
+            hash = (hash ^ UInt64(bitPattern: latBits)) &* 1099511628211
+            hash = (hash ^ UInt64(bitPattern: lonBits)) &* 1099511628211
+        }
+        return "\(polyline.count):\(hash)"
     }
 
     func updateRoute(polyline: [CLLocationCoordinate2D], waypoints: [CLLocationCoordinate2D], isRunning: Bool) {
         routeStrokeLayer.strokeColor = (isRunning ? UIColor(RelocTheme.emerald) : UIColor(RelocTheme.accent)).cgColor
 
-        let polySig: String
-        if let first = polyline.first, let last = polyline.last {
-            let mid = polyline[polyline.count / 2]
-            polySig = "\(polyline.count):\(String(format: "%.5f,%.5f", first.latitude, first.longitude)):\(String(format: "%.5f,%.5f", mid.latitude, mid.longitude)):\(String(format: "%.5f,%.5f", last.latitude, last.longitude))"
-        } else {
-            polySig = ""
-        }
+        let polySig = Self.polylineSignature(for: polyline)
         if polySig != lastPolylineSignature {
             lastPolylineSignature = polySig
             routePolylineNorms = polyline.map { WebMercatorProjection.toNormalized($0) }
@@ -427,6 +514,7 @@ final class WebMercatorCanvasView: UIView, UIGestureRecognizerDelegate {
         case .began:
             stopDisplayLink()
             draggingWaypointIndex = idx
+            draggingWaypointOriginalNorm = routeWaypointNorms[idx]
             RelocTheme.hapticMedium()
             UIView.animate(withDuration: 0.14) {
                 badge.transform = CGAffineTransform(scaleX: 1.25, y: 1.25)
@@ -437,6 +525,7 @@ final class WebMercatorCanvasView: UIView, UIGestureRecognizerDelegate {
             routeWaypointNorms[idx] = normalized(forScreenPoint: pt)
         case .ended:
             draggingWaypointIndex = nil
+            draggingWaypointOriginalNorm = nil
             let norm = normalized(forScreenPoint: pt)
             routeWaypointNorms[idx] = norm
             UIView.animate(withDuration: 0.14) {
@@ -446,6 +535,10 @@ final class WebMercatorCanvasView: UIView, UIGestureRecognizerDelegate {
             onMoveRouteWaypoint?(idx, coord)
         case .cancelled, .failed:
             draggingWaypointIndex = nil
+            if let orig = draggingWaypointOriginalNorm, routeWaypointNorms.indices.contains(idx) {
+                routeWaypointNorms[idx] = orig
+            }
+            draggingWaypointOriginalNorm = nil
             UIView.animate(withDuration: 0.14) {
                 badge.transform = .identity
             }
@@ -461,8 +554,9 @@ final class WebMercatorCanvasView: UIView, UIGestureRecognizerDelegate {
         _ gestureRecognizer: UIGestureRecognizer,
         shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
     ) -> Bool {
-        (gestureRecognizer === panGesture && otherGestureRecognizer is UIPinchGestureRecognizer)
-            || (gestureRecognizer is UIPinchGestureRecognizer && otherGestureRecognizer === panGesture)
+        // Pinch already tracks two-finger anchor translation; disallowing simultaneous pan+pinch
+        // prevents competing centerNorm writes and camera jumps.
+        false
     }
 
     @objc private func handlePan(_ gesture: UIPanGestureRecognizer) {
@@ -471,13 +565,28 @@ final class WebMercatorCanvasView: UIView, UIGestureRecognizerDelegate {
         case .began:
             stopDisplayLink()
             panStartCenterNorm = centerNorm
+            panNeedsRebaseAfterPinch = false
         case .changed:
+            if isPinchActive {
+                panNeedsRebaseAfterPinch = true
+                return
+            }
+            if panNeedsRebaseAfterPinch {
+                gesture.setTranslation(.zero, in: self)
+                panStartCenterNorm = centerNorm
+                panNeedsRebaseAfterPinch = false
+                return
+            }
             let translation = gesture.translation(in: self)
             let nx = panStartCenterNorm.x - Double(translation.x) / worldPixels
             let ny = panStartCenterNorm.y - Double(translation.y) / worldPixels
             centerNorm = CGPoint(x: nx - floor(nx), y: min(0.999, max(0.001, ny)))
             renderScene()
         case .ended:
+            panNeedsRebaseAfterPinch = false
+            if isPinchActive {
+                return
+            }
             let vel = gesture.velocity(in: self)
             let speed = hypot(vel.x, vel.y)
             if speed > 80 {
@@ -488,6 +597,7 @@ final class WebMercatorCanvasView: UIView, UIGestureRecognizerDelegate {
                 notifyRegionChanged()
             }
         case .cancelled:
+            panNeedsRebaseAfterPinch = false
             notifyRegionChanged()
         default:
             break
@@ -499,6 +609,8 @@ final class WebMercatorCanvasView: UIView, UIGestureRecognizerDelegate {
         switch gesture.state {
         case .began:
             stopDisplayLink()
+            isPinchActive = true
+            panNeedsRebaseAfterPinch = true
             pinchStartZoom = currentZoom
             pinchAnchorNorm = normalized(forScreenPoint: location)
         case .changed:
@@ -512,7 +624,9 @@ final class WebMercatorCanvasView: UIView, UIGestureRecognizerDelegate {
             let ny = pinchAnchorNorm.y - dy
             centerNorm = CGPoint(x: nx - floor(nx), y: min(0.999, max(0.001, ny)))
             renderScene()
-        case .ended, .cancelled:
+        case .ended, .cancelled, .failed:
+            isPinchActive = false
+            panNeedsRebaseAfterPinch = true
             notifyRegionChanged()
         default:
             break
@@ -530,6 +644,7 @@ final class WebMercatorCanvasView: UIView, UIGestureRecognizerDelegate {
         // 2-finger pan + pinch zoom forwarded from `freehandOverlay`.
         freehandOverlay.isDrawingEnabled = isFreehandDrawing
         panGesture?.isEnabled = !isFreehandDrawing
+        pinchGesture?.isEnabled = !isFreehandDrawing
         doubleTapGesture?.isEnabled = !isFreehandDrawing
         singleTapGesture?.isEnabled = !isFreehandDrawing
     }
@@ -643,7 +758,8 @@ final class WebMercatorCanvasView: UIView, UIGestureRecognizerDelegate {
         let minTileY = max(0, Int(floor((centerNorm.y - halfH) * Double(n))) - 1)
         let maxTileY = min(n - 1, Int(floor((centerNorm.y + halfH) * Double(n))) + 1)
 
-        var neededKeys = Set<TileKey>()
+        var neededDisplayKeys = Set<DisplayTileKey>()
+        var neededDataKeys = Set<TileKey>()
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -652,9 +768,10 @@ final class WebMercatorCanvasView: UIView, UIGestureRecognizerDelegate {
 
         for ty in minTileY...maxTileY {
             for rawTx in minTileX...maxTileX {
-                let wrappedX = ((rawTx % n) + n) % n
-                let key = TileKey(source: mapSource, z: tileZ, x: wrappedX, y: ty)
-                neededKeys.insert(key)
+                let displayKey = DisplayTileKey(source: mapSource, z: tileZ, rawX: rawTx, y: ty)
+                let dataKey = displayKey.dataKey(worldTiles: n)
+                neededDisplayKeys.insert(displayKey)
+                neededDataKeys.insert(dataKey)
 
                 let tileNormX = Double(rawTx) / Double(n)
                 let tileNormY = Double(ty) / Double(n)
@@ -677,33 +794,44 @@ final class WebMercatorCanvasView: UIView, UIGestureRecognizerDelegate {
                     height: max(1.0, y1 - y0)
                 )
 
-                if let existing = tileViews[key] {
+                if let existing = tileViews[displayKey] {
                     existing.frame = frame
+                    if existing.tag != 1 {
+                        if let cached = Self.memoryCache.object(forKey: dataKey.cacheKey) {
+                            existing.layer.contentsRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+                            existing.image = cached
+                            existing.tag = 1
+                        } else {
+                            fetchTile(for: dataKey)
+                        }
+                    }
                 } else {
                     let imgView = UIImageView(frame: frame)
                     imgView.contentMode = .scaleToFill
                     imgView.clipsToBounds = true
+                    imgView.tag = 0
                     tileContainer.addSubview(imgView)
-                    tileViews[key] = imgView
+                    tileViews[displayKey] = imgView
 
-                    if let cached = Self.memoryCache.object(forKey: key.cacheKey) {
+                    if let cached = Self.memoryCache.object(forKey: dataKey.cacheKey) {
                         imgView.image = cached
+                        imgView.tag = 1
                     } else {
-                        applyParentPreviewIfAvailable(to: imgView, for: key)
-                        fetchTile(for: key)
+                        applyParentPreviewIfAvailable(to: imgView, for: dataKey)
+                        fetchTile(for: dataKey)
                     }
                 }
             }
         }
 
         // Prune off-screen tile views and cancel stale downloads
-        for (key, view) in tileViews where !neededKeys.contains(key) {
+        for (displayKey, view) in tileViews where !neededDisplayKeys.contains(displayKey) {
             view.removeFromSuperview()
-            tileViews.removeValue(forKey: key)
+            tileViews.removeValue(forKey: displayKey)
         }
-        for (key, task) in inFlightTasks where !neededKeys.contains(key) {
+        for (dataKey, task) in inFlightTasks where !neededDataKeys.contains(dataKey) {
             task.cancel()
-            inFlightTasks.removeValue(forKey: key)
+            inFlightTasks.removeValue(forKey: dataKey)
         }
 
         layoutPins()
@@ -735,12 +863,20 @@ final class WebMercatorCanvasView: UIView, UIGestureRecognizerDelegate {
 
         if showActivePin {
             let activePt = screenPoint(for: WebMercatorProjection.toNormalized(activeCoord))
-            activePin.center = CGPoint(x: activePt.x, y: activePt.y - activePin.bounds.height / 2.0)
+            if activePin.isDirectional {
+                activePin.center = activePt
+            } else {
+                activePin.center = CGPoint(x: activePt.x, y: activePt.y - activePin.bounds.height / 2.0)
+            }
         }
 
         if let pending = pendingCoord {
             let pendingPt = screenPoint(for: WebMercatorProjection.toNormalized(pending))
             pendingPin.center = CGPoint(x: pendingPt.x, y: pendingPt.y - pendingPin.bounds.height / 2.0)
+        }
+
+        if isFreehandDrawing {
+            freehandOverlay.refreshAnchorOverlay()
         }
     }
 
@@ -786,35 +922,51 @@ final class WebMercatorCanvasView: UIView, UIGestureRecognizerDelegate {
         var req = URLRequest(url: tileURL(for: key))
         req.cachePolicy = .returnCacheDataElseLoad
 
+        var createdTask: URLSessionDataTask?
         let task = Self.tileSession.dataTask(with: req) { [weak self] data, response, error in
+            let wasCancelled = (error as? URLError)?.code == .cancelled
             let image: UIImage?
             if error == nil,
                let http = response as? HTTPURLResponse,
                (200...299).contains(http.statusCode),
                let data,
                let decoded = UIImage(data: data) {
-                image = decoded
+                // Decompress off the main thread for smooth panning & zooming.
+                image = decoded.preparingForDisplay() ?? decoded
             } else {
                 image = nil
             }
 
             DispatchQueue.main.async {
                 guard let self else { return }
-                self.inFlightTasks.removeValue(forKey: key)
+                if self.inFlightTasks[key] === createdTask {
+                    self.inFlightTasks.removeValue(forKey: key)
+                }
                 guard let image else {
-                    if self.failedTiles.count > 500 {
-                        self.failedTiles.removeAll()
+                    if !wasCancelled {
+                        if self.failedTiles.count > 500 {
+                            self.failedTiles.removeAll()
+                        }
+                        self.failedTiles[key] = CFAbsoluteTimeGetCurrent()
                     }
-                    self.failedTiles[key] = CFAbsoluteTimeGetCurrent()
                     return
                 }
-                Self.memoryCache.setObject(image, forKey: key.cacheKey)
-                if let imgView = self.tileViews[key] {
-                    imgView.layer.contentsRect = CGRect(x: 0, y: 0, width: 1, height: 1)
-                    imgView.image = image
+                self.failedTiles.removeValue(forKey: key)
+                let pixelCost = Int(image.size.width * image.scale * image.size.height * image.scale * 4)
+                Self.memoryCache.setObject(image, forKey: key.cacheKey, cost: max(1, pixelCost))
+                let n = 1 << key.z
+                for (displayKey, imgView) in self.tileViews
+                where displayKey.source == key.source && displayKey.z == key.z && displayKey.y == key.y {
+                    let wrappedX = ((displayKey.rawX % n) + n) % n
+                    if wrappedX == key.x {
+                        imgView.layer.contentsRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+                        imgView.image = image
+                        imgView.tag = 1
+                    }
                 }
             }
         }
+        createdTask = task
         inFlightTasks[key] = task
         task.resume()
     }
@@ -833,14 +985,36 @@ private final class MapPinView: UIView {
     enum Kind { case active, pending }
 
     private let kind: Kind
+    private let rotatableContainer = UIView()
+    private let pointerTipLayer = CAShapeLayer()
     private let badge = UIView()
     private let icon = UIImageView()
     private let stem = UIView()
+    private(set) var isDirectional: Bool = false
+    private var currentHeadingDegrees: Double?
+
+    private static let pinSymbolConfig = UIImage.SymbolConfiguration(pointSize: 15, weight: .bold)
+    private static let headingSymbolConfig = UIImage.SymbolConfiguration(pointSize: 13.5, weight: .bold)
 
     init(kind: Kind) {
         self.kind = kind
         super.init(frame: CGRect(x: 0, y: 0, width: 38, height: 46))
         isUserInteractionEnabled = false
+
+        stem.frame = CGRect(x: 17, y: 32, width: 4, height: 14)
+        stem.layer.cornerRadius = 2
+        stem.layer.borderWidth = 1
+        stem.layer.borderColor = UIColor.white.cgColor
+        addSubview(stem)
+
+        rotatableContainer.frame = bounds
+        addSubview(rotatableContainer)
+
+        pointerTipLayer.strokeColor = UIColor.white.cgColor
+        pointerTipLayer.lineWidth = 1.6
+        pointerTipLayer.lineJoin = .round
+        pointerTipLayer.isHidden = true
+        rotatableContainer.layer.addSublayer(pointerTipLayer)
 
         badge.frame = CGRect(x: 2, y: 0, width: 34, height: 34)
         badge.layer.cornerRadius = 17
@@ -850,21 +1024,14 @@ private final class MapPinView: UIView {
         badge.layer.shadowOpacity = 0.28
         badge.layer.shadowRadius = 5
         badge.layer.shadowOffset = CGSize(width: 0, height: 3)
-        addSubview(badge)
+        rotatableContainer.addSubview(badge)
 
         let symName = kind == .active ? "location.fill" : "mappin"
-        let cfg = UIImage.SymbolConfiguration(pointSize: 15, weight: .bold)
-        icon.image = UIImage(systemName: symName, withConfiguration: cfg)
+        icon.image = UIImage(systemName: symName, withConfiguration: Self.pinSymbolConfig)
         icon.tintColor = .white
         icon.contentMode = .center
         icon.frame = badge.bounds
         badge.addSubview(icon)
-
-        stem.frame = CGRect(x: 17, y: 32, width: 4, height: 14)
-        stem.layer.cornerRadius = 2
-        stem.layer.borderWidth = 1
-        stem.layer.borderColor = UIColor.white.cgColor
-        addSubview(stem)
 
         setRunning(false)
     }
@@ -883,6 +1050,61 @@ private final class MapPinView: UIView {
         }
         badge.backgroundColor = color
         stem.backgroundColor = color
+        pointerTipLayer.fillColor = color.cgColor
+    }
+
+    func setHeading(_ degrees: Double?) {
+        guard kind == .active else { return }
+        let wantDirectional = (degrees != nil)
+        if wantDirectional != isDirectional {
+            isDirectional = wantDirectional
+            if wantDirectional {
+                bounds = CGRect(x: 0, y: 0, width: 44, height: 44)
+                stem.isHidden = true
+                rotatableContainer.transform = .identity
+                rotatableContainer.frame = bounds
+
+                let tipPath = UIBezierPath()
+                tipPath.move(to: CGPoint(x: 22, y: 0.5))
+                tipPath.addLine(to: CGPoint(x: 16.5, y: 10.5))
+                tipPath.addLine(to: CGPoint(x: 27.5, y: 10.5))
+                tipPath.close()
+                pointerTipLayer.path = tipPath.cgPath
+                pointerTipLayer.isHidden = false
+
+                badge.frame = CGRect(x: 7, y: 7, width: 30, height: 30)
+                badge.layer.cornerRadius = 15
+                icon.frame = badge.bounds
+                icon.image = UIImage(systemName: "location.north.fill", withConfiguration: Self.headingSymbolConfig)
+            } else {
+                bounds = CGRect(x: 0, y: 0, width: 38, height: 46)
+                stem.isHidden = false
+                stem.frame = CGRect(x: 17, y: 32, width: 4, height: 14)
+                rotatableContainer.transform = .identity
+                rotatableContainer.frame = bounds
+                pointerTipLayer.isHidden = true
+
+                badge.frame = CGRect(x: 2, y: 0, width: 34, height: 34)
+                badge.layer.cornerRadius = 17
+                icon.frame = badge.bounds
+                icon.image = UIImage(systemName: "location.fill", withConfiguration: Self.pinSymbolConfig)
+                currentHeadingDegrees = nil
+            }
+        }
+
+        if let deg = degrees, deg.isFinite {
+            let norm = (deg.truncatingRemainder(dividingBy: 360.0) + 360.0).truncatingRemainder(dividingBy: 360.0)
+            let radians = CGFloat(norm * .pi / 180.0)
+            let shouldAnimate = currentHeadingDegrees != nil
+            currentHeadingDegrees = norm
+            if shouldAnimate {
+                UIView.animate(withDuration: 0.16, delay: 0, options: [.beginFromCurrentState, .curveEaseOut, .allowUserInteraction]) {
+                    self.rotatableContainer.transform = CGAffineTransform(rotationAngle: radians)
+                }
+            } else {
+                rotatableContainer.transform = CGAffineTransform(rotationAngle: radians)
+            }
+        }
     }
 }
 

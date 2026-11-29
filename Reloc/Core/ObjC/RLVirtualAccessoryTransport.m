@@ -55,6 +55,8 @@ static NSString *RLVirtualLocalized(NSString *key) {
         code = @"ja";
     } else if ([pref isEqualToString:@"ko"]) {
         code = @"ko";
+    } else if ([pref isEqualToString:@"ar"]) {
+        code = @"ar";
     } else {
         NSString *sys = NSBundle.mainBundle.preferredLocalizations.firstObject ?: NSLocale.preferredLanguages.firstObject ?: @"en";
         NSString *lower = sys.lowercaseString;
@@ -68,6 +70,8 @@ static NSString *RLVirtualLocalized(NSString *key) {
             code = @"ja";
         } else if ([lower hasPrefix:@"ko"]) {
             code = @"ko";
+        } else if ([lower hasPrefix:@"ar"]) {
+            code = @"ar";
         } else {
             code = @"en";
         }
@@ -164,20 +168,24 @@ static BOOL HasSignature(id receiver, NSString *name, NSString *result, NSArray<
         __block NSError *setupError = nil;
         // Serialize CoreAccessories create/publish strictly behind any previous transport teardown.
         dispatch_sync(RLVirtualAccessoryLifecycleQueue(), ^{
-            // Verified against iOS 27.0.1's exported enum string tables:
-            // connection 0 = Virtual, transport 5 = Generic, protocol 4 = iAP2.
-            self->_connectionUUID = [self->_client createConnectionWithType:0 andIdentifier:identifier];
-            if (!self->_connectionUUID) {
-                setupError = VirtualError(RLVirtualLocalized(@"error.virtual.create_conn"));
-                return;
-            }
-            self->_endpointUUID = [self->_client createEndpointWithTransportType:5 andProtocol:4 andIdentifier:identifier
-                andDataOutHandler:^(NSString *connection, NSString *endpoint, NSData *data) {
-                    [weakSelf receiveData:data];
-                } forConnectionWithUUID:self->_connectionUUID publishConnection:NO];
-            if (!self->_endpointUUID || ![self->_client publishConnectionWithUUID:self->_connectionUUID]) {
-                setupError = VirtualError(RLVirtualLocalized(@"error.virtual.create_endpoint"));
-                return;
+            @try {
+                // Verified against iOS 27.0.1's exported enum string tables:
+                // connection 0 = Virtual, transport 5 = Generic, protocol 4 = iAP2.
+                self->_connectionUUID = [self->_client createConnectionWithType:0 andIdentifier:identifier];
+                if (!self->_connectionUUID) {
+                    setupError = VirtualError(RLVirtualLocalized(@"error.virtual.create_conn"));
+                    return;
+                }
+                self->_endpointUUID = [self->_client createEndpointWithTransportType:5 andProtocol:4 andIdentifier:identifier
+                    andDataOutHandler:^(NSString *connection, NSString *endpoint, NSData *data) {
+                        [weakSelf receiveData:data];
+                    } forConnectionWithUUID:self->_connectionUUID publishConnection:NO];
+                if (!self->_endpointUUID || ![self->_client publishConnectionWithUUID:self->_connectionUUID]) {
+                    setupError = VirtualError(RLVirtualLocalized(@"error.virtual.create_endpoint"));
+                    return;
+                }
+            } @catch (NSException *exception) {
+                setupError = VirtualError(exception.reason ?: exception.name);
             }
         });
         if (setupError) {
@@ -189,12 +197,15 @@ static BOOL HasSignature(id receiver, NSString *name, NSString *result, NSArray<
         dispatch_group_async(_pump, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             uint8_t bytes[8192];
             for (;;) {
+                RLVirtualAccessoryTransport *precheck = weakSelf;
+                if (!precheck || atomic_load(&precheck->_closed)) break;
                 ssize_t count = recv(pumpFD, bytes, sizeof(bytes), 0);
                 if (count < 0 && errno == EINTR) continue;
                 if (count <= 0) break;
                 @autoreleasepool {
                     RLVirtualAccessoryTransport *transport = weakSelf;
-                    if (!transport || ![transport forwardData:[NSData dataWithBytes:bytes length:(NSUInteger)count]]) break;
+                    if (!transport || atomic_load(&transport->_closed)) break;
+                    if (![transport forwardData:[NSData dataWithBytes:bytes length:(NSUInteger)count]]) break;
                 }
             }
         });
@@ -204,8 +215,12 @@ static BOOL HasSignature(id receiver, NSString *name, NSString *result, NSArray<
         NSError *lastDetectionError = nil;
         for (int attempt = 1; attempt <= 3; attempt++) {
             lastDetectionError = nil;
-            if (![_socket writeData:detection timeout:1.5 error:&lastDetectionError]) {
-                break;
+            // Send on attempt 1, allow a quiet extra wait on attempt 2 to avoid duplicate late echoes,
+            // and resend once on attempt 3 if accessoryd never answered.
+            if (attempt == 1 || attempt == 3) {
+                if (![_socket writeData:detection timeout:1.5 error:&lastDetectionError]) {
+                    break;
+                }
             }
             BOOL timedOut = NO;
             NSData *echo = [_socket readExactLength:detection.length timeout:1.2 timedOut:&timedOut error:&lastDetectionError];
@@ -289,30 +304,36 @@ static BOOL HasSignature(id receiver, NSString *name, NSString *result, NSArray<
     if (fd >= 0) shutdown(fd, SHUT_RDWR);
 
     // Serialize teardown on the shared CoreAccessories lifecycle queue so any subsequent
-    // reconnect waits until this endpoint & connection are fully removed and fd is closed.
+    // reconnect waits until this endpoint & connection are fully removed. Defer close(fd)
+    // to dispatch_group_notify so pumpFD is never closed while the pump block can still touch it.
     id<RLACCTransportClient> client = _client;
     NSString *endpoint = _endpointUUID;
     NSString *connection = _connectionUUID;
     dispatch_group_t pump = _pump;
     NSLock *writeLock = _writeLock;
     void (^handler)(NSString *, NSDictionary *) = _eventHandler;
+    BOOL hasCoreAccessoriesResources = (endpoint != nil || connection != nil);
     dispatch_async(RLVirtualAccessoryLifecycleQueue(), ^{
-        dispatch_group_wait(pump, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)));
-        // Ensure any in-flight receiveData: write has exited before closing fd.
-        [writeLock lock];
-        [writeLock unlock];
-        @try {
-            BOOL endpointRemoved = NO;
+        if (hasCoreAccessoriesResources) {
             @try {
-                endpointRemoved = !endpoint || [client destroyEndpointWithUUID:endpoint];
-            } @finally {
-                BOOL connectionRemoved = !connection || [client destroyConnectionWithUUID:connection];
-                if (handler) handler(@"virtual_accessory_closed", @{@"endpoint_removed": @(endpointRemoved), @"connection_removed": @(connectionRemoved)});
+                BOOL endpointRemoved = NO;
+                @try {
+                    endpointRemoved = !endpoint || [client destroyEndpointWithUUID:endpoint];
+                } @finally {
+                    BOOL connectionRemoved = !connection || [client destroyConnectionWithUUID:connection];
+                    if (handler) handler(@"virtual_accessory_closed", @{@"endpoint_removed": @(endpointRemoved), @"connection_removed": @(connectionRemoved)});
+                }
+            } @catch (NSException *exception) {
+                if (handler) handler(@"virtual_accessory_cleanup_error", @{@"detail": exception.reason ?: exception.name});
             }
-        } @catch (NSException *exception) {
-            if (handler) handler(@"virtual_accessory_cleanup_error", @{@"detail": exception.reason ?: exception.name});
-        } @finally {
-            if (fd >= 0) close(fd);
+        }
+        if (fd >= 0) {
+            dispatch_group_notify(pump, RLVirtualAccessoryLifecycleQueue(), ^{
+                // Ensure any in-flight receiveData: write has exited before closing fd.
+                [writeLock lock];
+                [writeLock unlock];
+                close(fd);
+            });
         }
     });
 }

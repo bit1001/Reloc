@@ -139,9 +139,12 @@ struct RelocPrimaryButton: View {
                     .font(.subheadline.weight(.bold))
                 Text(title)
                     .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
             }
             .foregroundStyle(.white)
             .frame(maxWidth: .infinity)
+            .padding(.horizontal, 8)
             .padding(.vertical, 12)
             .background(
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -171,11 +174,12 @@ struct SettingsIconBadge: View {
 struct PulsingStatusDot: View {
     let color: Color
     let isPulsing: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var pulse = false
 
     var body: some View {
         ZStack {
-            if isPulsing {
+            if isPulsing && !reduceMotion {
                 Circle()
                     .fill(color.opacity(0.35))
                     .frame(width: 15, height: 15)
@@ -189,10 +193,13 @@ struct PulsingStatusDot: View {
         }
         .frame(width: 16, height: 16)
         .onAppear {
-            if isPulsing { pulse = true }
+            if isPulsing && !reduceMotion { pulse = true }
         }
         .relocOnChange(of: isPulsing) { active in
-            pulse = active
+            pulse = active && !reduceMotion
+        }
+        .relocOnChange(of: reduceMotion) { reduced in
+            pulse = isPulsing && !reduced
         }
     }
 }

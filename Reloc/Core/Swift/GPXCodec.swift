@@ -162,21 +162,71 @@ public enum GPXCodec {
                 fileURL.stopAccessingSecurityScopedResource()
             }
         }
-        let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path)
-        if let size = (attrs?[.size] as? NSNumber)?.intValue, size > maxImportBytes {
-            throw GPXCodecError.fileTooLarge
-        }
-        let data: Data
-        do {
-            data = try Data(contentsOf: fileURL, options: .mappedIfSafe)
-        } catch {
-            throw GPXCodecError.unreadableFile
-        }
-        let fallbackName = fileURL.deletingPathExtension().lastPathComponent
+        let data = try readImportData(from: fileURL)
+        let rawFallback = fileURL.deletingPathExtension().lastPathComponent
+        let fallbackName = stripStagingUUIDPrefix(rawFallback)
         return try parse(data: data, fallbackName: fallbackName, defaultAltitude: defaultAltitude)
     }
 
+    private static func stripStagingUUIDPrefix(_ name: String) -> String {
+        // Strip leading "<36-char-UUID>_" staging prefix created by UIDocumentPicker copy staging.
+        let chars = Array(name)
+        guard chars.count > 37, chars[36] == "_" else { return name }
+        let prefix = String(chars[0..<36])
+        guard UUID(uuidString: prefix) != nil else { return name }
+        return String(chars[37...])
+    }
+
+    private static func readImportData(from fileURL: URL) throws -> Data {
+        func loadDirect(_ url: URL) throws -> Data {
+            let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+            if let size = (attrs?[.size] as? NSNumber)?.intValue, size > maxImportBytes {
+                throw GPXCodecError.fileTooLarge
+            }
+            let data = try Data(contentsOf: url)
+            if data.count > maxImportBytes {
+                throw GPXCodecError.fileTooLarge
+            }
+            return data
+        }
+
+        do {
+            return try loadDirect(fileURL)
+        } catch let gpxErr as GPXCodecError {
+            throw gpxErr
+        } catch {
+            var coordError: NSError?
+            var result: Result<Data, Error>?
+            let coordinator = NSFileCoordinator()
+            coordinator.coordinate(readingItemAt: fileURL, options: [], error: &coordError) { readableURL in
+                do {
+                    result = .success(try loadDirect(readableURL))
+                } catch {
+                    result = .failure(error)
+                }
+            }
+            if let result {
+                switch result {
+                case .success(let data):
+                    return data
+                case .failure(let err as GPXCodecError):
+                    throw err
+                case .failure:
+                    throw GPXCodecError.unreadableFile
+                }
+            }
+            throw GPXCodecError.unreadableFile
+        }
+    }
+
     // MARK: - Export (Generate GPX 1.1)
+
+    private static let isoFormatterLock = NSLock()
+    private static let sharedISOFormatter: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
 
     /// Exports a route (WGS-84 polyline + optional waypoints) into standards-compliant GPX 1.1 XML.
     public static func exportRoute(
@@ -187,8 +237,9 @@ public enum GPXCodec {
         startDate: Date = Date()
     ) -> Data {
         let safeName = cleanName(name) ?? "Reloc Route"
-        let iso = ISO8601DateFormatter()
-        iso.formatOptions = [.withInternetDateTime]
+        isoFormatterLock.lock()
+        defer { isoFormatterLock.unlock() }
+        let iso = sharedISOFormatter
 
         var lines: [String] = []
         lines.reserveCapacity(points.count + waypoints.count + 16)
@@ -434,6 +485,12 @@ public enum GPXCodec {
 
         func parser(_ parser: XMLParser, foundCharacters string: String) {
             currentText.append(string)
+        }
+
+        func parser(_ parser: XMLParser, foundCDATA CDATABlock: Data) {
+            if let str = String(data: CDATABlock, encoding: .utf8) {
+                currentText.append(str)
+            }
         }
 
         func parser(

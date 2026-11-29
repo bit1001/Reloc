@@ -30,6 +30,7 @@ struct ProtocolLogsView: View {
 
     private static let timeFormatter: DateFormatter = {
         let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
         f.dateFormat = "HH:mm:ss.SSS"
         return f
     }()
@@ -137,6 +138,7 @@ struct ProtocolLogsView: View {
                                             .textSelection(.enabled)
                                             .padding(8)
                                             .frame(maxWidth: .infinity, alignment: .leading)
+                                            .environment(\.layoutDirection, .leftToRight)
                                             .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                                     }
                                     .padding(.horizontal, 14)
@@ -206,23 +208,32 @@ struct ProtocolLogsView: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button {
-                    RelocTheme.hapticLight()
-                    if monitor.isMonitoring {
-                        monitor.stop()
-                    } else {
-                        monitor.requestAndStart()
-                    }
-                } label: {
-                    Text(monitor.isMonitoring ? L10n.tr("common.stop") : L10n.tr("logs.telemetry.start"))
+                if viewModel.snapshot.isRunning {
+                    Text(L10n.tr("places.active_badge"))
                         .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(
-                            (monitor.isMonitoring ? RelocTheme.crimson : RelocTheme.accent).opacity(0.16),
-                            in: Capsule()
-                        )
-                        .foregroundStyle(monitor.isMonitoring ? RelocTheme.crimson : RelocTheme.accent)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 5.5)
+                        .background(RelocTheme.emerald.opacity(0.16), in: Capsule())
+                        .foregroundStyle(RelocTheme.emerald)
+                } else {
+                    Button {
+                        RelocTheme.hapticLight()
+                        if monitor.isMonitoring {
+                            monitor.stop()
+                        } else {
+                            monitor.requestAndStart()
+                        }
+                    } label: {
+                        Text(monitor.isMonitoring ? L10n.tr("common.stop") : L10n.tr("logs.telemetry.start"))
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(
+                                (monitor.isMonitoring ? RelocTheme.crimson : RelocTheme.accent).opacity(0.16),
+                                in: Capsule()
+                            )
+                            .foregroundStyle(monitor.isMonitoring ? RelocTheme.crimson : RelocTheme.accent)
+                    }
                 }
             }
 
@@ -269,6 +280,7 @@ struct ProtocolLogsView: View {
                 .font(.caption.monospacedDigit().weight(.semibold))
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
+                .environment(\.layoutDirection, .leftToRight)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(9)
@@ -287,9 +299,13 @@ struct ProtocolLogsView: View {
             VStack(alignment: .leading, spacing: 0) {
                 Text("\(title): \(text)")
                     .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
                 Text(key)
                     .font(.system(size: 9, design: .monospaced))
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
